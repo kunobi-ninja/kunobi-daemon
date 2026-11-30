@@ -1,6 +1,6 @@
 [package]
 name = "kunobi-daemon"
-version = "0.10.3"
+version = "0.10.4"
 edition = "2024"
 rust-version = "1.89"
 license = "Apache-2.0"
@@ -40,7 +40,7 @@ socket2 = { version = "0.6", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 widestring = { version = "1.2", optional = true }
-interprocess = { version = "2.4.3", optional = true, default-features = false }
+interprocess = { version = "2.4.11", optional = true, default-features = false }
 windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 [target.'cfg(loom)'.dependencies]
