@@ -858,13 +858,24 @@ mod tests {
         running.recv().await.unwrap();
         lifecycle.start_drain();
         // Queued before the loop sees the drain: closed with the listener
-        // rather than left waiting for the handlers.
-        let mut queued = tokio::net::UnixStream::connect(&path).await.unwrap();
-        let mut byte = [0];
-        let closed = tokio::time::timeout(Duration::from_secs(5), queued.read(&mut byte))
-            .await
-            .expect("a queued client waited while a handler drained");
-        assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+        // rather than left waiting for the handlers. If the loop closed the
+        // listener first, the connect itself fails, which is as good.
+        match tokio::net::UnixStream::connect(&path).await {
+            Ok(mut queued) => {
+                let mut byte = [0];
+                let closed = tokio::time::timeout(Duration::from_secs(5), queued.read(&mut byte))
+                    .await
+                    .expect("a queued client waited while a handler drained");
+                assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+            }
+            Err(error) => assert!(
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::ConnectionRefused | io::ErrorKind::ConnectionReset
+                ),
+                "{error:?}"
+            ),
+        }
         // The OS refuses anyone later, so a successor can take the path.
         let refused = tokio::net::UnixStream::connect(&path).await.unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
