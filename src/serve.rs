@@ -12,11 +12,15 @@
 //! 4. Run the consumer's handler with the [`Authenticated`] connection and its
 //!    permit.
 //!
-//! When [`Lifecycle`] starts draining, the loop stops accepting, gives the
-//! running handlers until the drain budget expires, then aborts the rest and
-//! reports what happened. Handlers still take a [`crate::RequestGuard`] per
-//! operation; [`Lifecycle::unless_draining`] stops a persistent connection
-//! from reading new requests once draining starts.
+//! When [`Lifecycle`] starts draining, the loop closes the listener at once,
+//! gives the running handlers until the drain budget expires, then aborts the
+//! rest and reports what happened. A client that connects after that is
+//! refused by the OS, which it can retry or answer by reading discovery
+//! again, and a successor can claim the endpoint. Connections the OS had
+//! queued but the loop had not accepted are closed with the listener.
+//! Handlers still take a [`crate::RequestGuard`] per operation;
+//! [`Lifecycle::unless_draining`] stops a persistent connection from reading
+//! new requests once draining starts.
 //!
 //! Shut down by starting the drain and awaiting [`serve`]. Dropping the
 //! [`serve`] future instead aborts the handlers without waiting for them.
@@ -73,6 +77,9 @@ pub struct Served {
     pub unauthenticated: u64,
     /// Authenticated connections dropped because their pool was full.
     pub over_capacity: u64,
+    /// Authenticated connections dropped because draining started while
+    /// they were being checked.
+    pub refused_draining: u64,
     /// Handlers cancelled because they were still running when the drain
     /// budget expired.
     pub aborted: u64,
@@ -83,6 +90,15 @@ pub struct Served {
 fn is_descriptor_exhaustion(error: &io::Error) -> bool {
     // EMFILE and ENFILE, the same numbers on Linux, macOS and the BSDs.
     cfg!(unix) && matches!(error.raw_os_error(), Some(23 | 24))
+}
+
+/// Whether an accept error concerns only the attempt: a signal interrupted
+/// it, or a client gave up before it was accepted. Accept again at once.
+fn is_spurious(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+    )
 }
 
 /// Configure an accept loop with its listener, lifecycle, admission and peer policy.
@@ -136,6 +152,8 @@ impl std::error::Error for ServeError {
 impl<L, P> Serve<L, P> {
     /// Give running handlers this long to finish after draining starts.
     /// The default is five seconds. Remaining handlers are then aborted.
+    /// A budget too long to represent, such as [`Duration::MAX`], never
+    /// aborts them.
     pub fn drain_budget(mut self, budget: Duration) -> Self {
         self.drain_budget = budget;
         self
@@ -144,8 +162,12 @@ impl<L, P> Serve<L, P> {
     /// Accept, authenticate, admit and serve until the lifecycle drains.
     ///
     /// `pool` chooses capacity for a grant; `handler` owns the authenticated
-    /// connection and its permit. An accept failure drains handlers before
-    /// returning [`ServeError`]. Dropping the future aborts handlers immediately.
+    /// connection and its permit. The listener is closed as soon as the loop
+    /// stops, before running handlers drain. An accept failure starts the
+    /// lifecycle's drain, so persistent handlers stop taking requests, and
+    /// drains handlers before returning [`ServeError`]. Interrupted and
+    /// aborted accepts are retried. Dropping the future aborts handlers
+    /// immediately.
     pub async fn run<H, F>(
         self,
         pool: impl Fn(&P::Grant) -> Pool,
@@ -190,11 +212,13 @@ impl<L, P> Serve<L, P> {
                         };
                         // Draining can start while this peer is checked.
                         if !lifecycle.accepting_calls() {
+                            served.refused_draining += 1;
                             break 'accept Ok(());
                         }
                         served.admitted += 1;
                         handlers.spawn(handler(authenticated, permit));
                     }
+                    Err(error) if is_spurious(&error) => {}
                     Err(error) if is_descriptor_exhaustion(&error) => {
                         tokio::select! {
                             () = lifecycle.draining() => break 'accept Ok(()),
@@ -205,6 +229,12 @@ impl<L, P> Serve<L, P> {
                 },
             }
         };
+        // Refuse new clients now instead of leaving them queued, unanswered,
+        // until the handlers drain.
+        drop(listener);
+        if stopped.is_err() {
+            lifecycle.start_drain();
+        }
         served.aborted = finish(&mut handlers, drain_budget).await;
         stopped
             .map(|()| served)
@@ -221,15 +251,20 @@ async fn descriptor_backoff() {
 }
 
 /// Give running handlers until `budget` expires, abort the rest, and count the
-/// handlers that were cancelled.
+/// handlers that were cancelled. A budget past the clock's range never expires.
 async fn finish(handlers: &mut JoinSet<()>, budget: Duration) -> u64 {
-    let deadline = tokio::time::Instant::now() + budget;
+    let deadline = tokio::time::Instant::now().checked_add(budget);
     while !handlers.is_empty() {
-        if tokio::time::timeout_at(deadline, handlers.join_next())
-            .await
-            .is_err()
-        {
-            break;
+        let next = handlers.join_next();
+        match deadline {
+            Some(deadline) => {
+                if tokio::time::timeout_at(deadline, next).await.is_err() {
+                    break;
+                }
+            }
+            None => {
+                next.await;
+            }
         }
     }
     handlers.abort_all();
@@ -692,7 +727,151 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(served.admitted, 0);
+        assert_eq!((served.admitted, served.refused_draining), (0, 1));
+    }
+
+    #[test]
+    fn only_interrupted_and_aborted_accepts_are_spurious() {
+        assert!(is_spurious(&io::ErrorKind::Interrupted.into()));
+        assert!(is_spurious(&io::ErrorKind::ConnectionAborted.into()));
+        assert!(!is_spurious(&io::ErrorKind::PermissionDenied.into()));
+        assert!(!is_spurious(&io::Error::from_raw_os_error(24)));
+    }
+
+    #[tokio::test]
+    async fn an_interrupted_or_aborted_accept_does_not_stop_the_loop() {
+        let served = serve_scripted(
+            Scripted::new([
+                Err(io::ErrorKind::Interrupted.into()),
+                Err(io::ErrorKind::ConnectionAborted.into()),
+                Ok(same_user()),
+            ]),
+            SameUser,
+            Arc::new(Lifecycle::default()),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(served.admitted, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_accept_failure_starts_the_drain_so_persistent_handlers_stop() {
+        let lifecycle = Arc::new(Lifecycle::default());
+        let began = tokio::time::Instant::now();
+        let error = serve(
+            Scripted::new([Ok(same_user()), Err(io::ErrorKind::PermissionDenied.into())]),
+            Arc::clone(&lifecycle),
+            Arc::new(Admission::new(Limits::default())),
+            SameUser,
+        )
+        .run(|()| Pool::Application, {
+            let lifecycle = Arc::clone(&lifecycle);
+            move |_connection, permit| {
+                let lifecycle = Arc::clone(&lifecycle);
+                async move {
+                    let _permit = permit;
+                    // A persistent connection waiting for its next request.
+                    lifecycle
+                        .unless_draining(std::future::pending::<()>())
+                        .await;
+                }
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(!lifecycle.accepting_calls());
+        assert_eq!((error.served.admitted, error.served.aborted), (1, 0));
+        assert_eq!(began.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_budget_too_long_to_represent_waits_for_handlers() {
+        let lifecycle = Arc::new(Lifecycle::default());
+        let (started, mut ready) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::clone(&release);
+        let server = tokio::spawn(
+            serve(
+                Scripted::new([Ok(same_user())]),
+                Arc::clone(&lifecycle),
+                Arc::new(Admission::new(Limits::default())),
+                SameUser,
+            )
+            .drain_budget(Duration::MAX)
+            .run(
+                |()| Pool::Application,
+                move |_connection, permit| {
+                    let started = started.clone();
+                    let finish = Arc::clone(&finish);
+                    async move {
+                        let _permit = permit;
+                        started.send(()).unwrap();
+                        finish.notified().await;
+                    }
+                },
+            ),
+        );
+        ready.recv().await.unwrap();
+        lifecycle.start_drain();
+        tokio::time::advance(Duration::from_secs(365 * 24 * 3600)).await;
+        tokio::task::yield_now().await;
+        assert!(!server.is_finished());
+        release.notify_one();
+        let served = server.await.unwrap().unwrap();
+        assert_eq!((served.admitted, served.aborted), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn draining_closes_the_listener_before_handlers_finish() {
+        let Fixture {
+            _dir,
+            path,
+            listener,
+        } = fixture();
+        let lifecycle = Arc::new(Lifecycle::default());
+        let (started, mut running) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::clone(&release);
+        let server = tokio::spawn(
+            serve(
+                listener,
+                Arc::clone(&lifecycle),
+                Arc::new(Admission::new(Limits::default())),
+                SameUser,
+            )
+            .drain_budget(Duration::from_secs(60))
+            .run(
+                |()| Pool::Application,
+                move |_connection, permit| {
+                    let started = started.clone();
+                    let finish = Arc::clone(&finish);
+                    async move {
+                        let _permit = permit;
+                        started.send(()).unwrap();
+                        finish.notified().await;
+                    }
+                },
+            ),
+        );
+        let _client = tokio::net::UnixStream::connect(&path).await.unwrap();
+        running.recv().await.unwrap();
+        lifecycle.start_drain();
+        // Queued before the loop sees the drain: closed with the listener
+        // rather than left waiting for the handlers.
+        let mut queued = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let mut byte = [0];
+        let closed = tokio::time::timeout(Duration::from_secs(5), queued.read(&mut byte))
+            .await
+            .expect("a queued client waited while a handler drained");
+        assert!(matches!(closed, Ok(0) | Err(_)), "{closed:?}");
+        // The OS refuses anyone later, so a successor can take the path.
+        let refused = tokio::net::UnixStream::connect(&path).await.unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(!server.is_finished());
+        release.notify_one();
+        let served = server.await.unwrap().unwrap();
+        assert_eq!((served.admitted, served.aborted), (1, 0));
     }
 
     #[tokio::test]

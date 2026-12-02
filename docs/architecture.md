@@ -35,9 +35,10 @@ numeric agreement, not executable identity or authorship of a discovery record.
 
 `serve::serve(listener, lifecycle, admission, policy)` configures the accept loop.
 Set its `drain_budget`, then call `run(pool, handler)`. Authentication precedes
-capacity assignment. Its counts distinguish unauthenticated peers from full pools,
-and a fatal accept error retains those counts after handlers drain. Rejections
-are recorded when the lifecycle has observations attached.
+capacity assignment. Its counts distinguish unauthenticated peers from full pools
+and from peers turned away because draining started while they were checked.
+A fatal accept error starts the drain and retains those counts after handlers
+drain. Rejections are recorded when the lifecycle has observations attached.
 
 `client::health` and `client::drain` check the same-user peer, an optional expected
 PID, and the PID in the reply before accepting it. Credential-query failures,
@@ -253,10 +254,14 @@ sandboxes or mitigations, and callers must recheck before delegating work.
 `serve::serve` is the accept loop built on that flow. It authenticates each
 connection before taking an admission permit, so a rejected peer never holds
 capacity; picks the pool from the grant; pauses briefly when the process runs
-out of file descriptors; stops accepting when `Lifecycle` drains; and gives
-running handlers a drain budget before aborting them. It reports admitted,
-rejected, refused and aborted connections. Persistent connections use
+out of file descriptors; closes the listener as soon as `Lifecycle` drains; and
+gives running handlers a drain budget before aborting them. A client that
+connects during the drain is refused at once, which `client::health` reports as
+a transient `Unavailable`, and a successor can bind the endpoint. It reports
+admitted, rejected, refused and aborted connections. Persistent connections use
 `Lifecycle::unless_draining` to stop reading new requests once draining starts.
+A WATCH subscription ends with its draining event, so it does not hold the
+drain open.
 
 `client::request` (with `client::health` and `client::drain`) is the blocking
 control client built on that flow. Before trusting a reply it requires the
