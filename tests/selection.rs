@@ -198,6 +198,74 @@ fn a_proof_returned_after_the_round_deadline_is_rejected() {
     );
 }
 
+/// The driver commits while a probe runs, and the probe then uses its whole
+/// deadline, as one to an endpoint that accepts and never answers does.
+struct CommitsDuringALongProbe {
+    committed: bool,
+    reads: usize,
+}
+
+impl Evidence for CommitsDuringALongProbe {
+    type Proof = ();
+    type Error = ();
+    fn committed(&mut self) -> Result<bool, ()> {
+        self.reads += 1;
+        Ok(self.committed)
+    }
+    fn probe(&mut self, deadline: Instant) -> Result<Option<()>, ()> {
+        self.committed = true;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The fixture holds its probe to the deadline while the commit lands."
+        )]
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        Ok(None)
+    }
+}
+
+#[test]
+fn a_commit_during_the_last_probe_is_not_reported_as_not_committed() {
+    // The record read before the probe is stale when it ends at the commit
+    // budget. Reporting NotCommitted from it let the caller discard, and so
+    // stop, the daemon that had just been selected.
+    let budget = Budget {
+        commit: Duration::from_millis(100),
+        proof: Duration::from_millis(50),
+    };
+    let mut evidence = CommitsDuringALongProbe {
+        committed: false,
+        reads: 0,
+    };
+    assert_eq!(
+        await_selection(budget, &mut evidence),
+        Ok(Selection::Committed)
+    );
+    assert_eq!(evidence.reads, 2);
+}
+
+#[test]
+fn unbounded_budgets_do_not_overflow_the_deadline() {
+    let budget = Budget {
+        commit: Duration::MAX,
+        proof: Duration::MAX,
+    };
+    let mut script = Script::new();
+    script.ready_at_round = Some(1);
+    assert_eq!(
+        await_selection(budget, &mut script),
+        Ok(Selection::Current("candidate"))
+    );
+
+    // Once committed, the proof window is unbounded too.
+    let mut script = Script::new();
+    script.commit_at_round = Some(0);
+    script.ready_at_round = Some(1);
+    assert_eq!(
+        await_selection(budget, &mut script),
+        Ok(Selection::Current("candidate"))
+    );
+}
+
 #[test]
 fn record_and_probe_errors_end_the_wait() {
     struct Failing(bool);
@@ -344,6 +412,59 @@ mod asynchronous {
         // The hung probe was cut at the proof budget, not the commit budget.
         assert!(start.elapsed() >= BUDGET.proof);
         assert!(start.elapsed() < BUDGET.commit);
+    }
+
+    /// The driver commits while a probe runs, and the probe then hangs until
+    /// the round's deadline cuts it.
+    struct CommitsDuringAHungProbe {
+        committed: bool,
+        reads: usize,
+    }
+
+    impl AsyncEvidence for CommitsDuringAHungProbe {
+        type Proof = ();
+        type Error = ();
+        async fn committed(&mut self) -> Result<bool, ()> {
+            self.reads += 1;
+            Ok(self.committed)
+        }
+        async fn probe(&mut self) -> Result<Option<()>, ()> {
+            self.committed = true;
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_commit_during_the_last_probe_is_not_reported_as_not_committed() {
+        let budget = Budget {
+            commit: Duration::from_millis(100),
+            proof: Duration::from_millis(50),
+        };
+        let mut evidence = CommitsDuringAHungProbe {
+            committed: false,
+            reads: 0,
+        };
+        assert_eq!(
+            await_selection_async(budget, &mut evidence).await,
+            Ok(Selection::Committed)
+        );
+        assert_eq!(evidence.reads, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unbounded_budgets_do_not_overflow_the_deadline() {
+        let budget = Budget {
+            commit: Duration::MAX,
+            proof: Duration::MAX,
+        };
+        let mut handoff = Handoff {
+            committed: Arc::new(AtomicBool::new(false)),
+            probes: 0,
+        };
+        assert_eq!(
+            await_selection_async(budget, &mut handoff).await,
+            Ok(Selection::Current(2))
+        );
     }
 
     #[tokio::test(start_paused = true)]
