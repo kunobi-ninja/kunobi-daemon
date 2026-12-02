@@ -57,7 +57,8 @@ impl RecordOptions {
     /// through the publisher's own handle. On a file system without POSIX
     /// renames the record is reopened by name for that, and the open waits out
     /// a concurrent replacement as [`RecordSlot::read`] does. An error from
-    /// that step means the record is in place but may not survive a crash.
+    /// that step means the record is in place but may not survive a crash:
+    /// it carries [`NotDurable`], and [`record_published`] is true for it.
     pub const fn durable(mut self, durable: bool) -> Self {
         self.durable = durable;
         self
@@ -105,6 +106,11 @@ pub fn publish_record(path: &Path, contents: &[u8]) -> io::Result<()> {
 }
 
 /// [`publish_record`] with a chosen mode and durability.
+///
+/// With `durable`, an error can come after the rename, when the new record
+/// is already visible. That error wraps [`NotDurable`] and keeps the kind of
+/// the failure; [`record_published`] tells it apart from an error that left
+/// the old record in place.
 pub fn publish_record_with(path: &Path, contents: &[u8], options: RecordOptions) -> io::Result<()> {
     let parent = path
         .parent()
@@ -153,6 +159,48 @@ pub fn publish_record_with(path: &Path, contents: &[u8], options: RecordOptions)
     replace(file, &temporary.0, path, options.durable)
 }
 
+/// The record was published, but the step that makes its rename survive a
+/// crash failed.
+///
+/// A durable [`publish_record_with`], [`RecordSlot::replace`],
+/// [`RecordSlot::repair`] or [`RecordSlot::replace_if`] returns this inside
+/// an [`io::Error`] of the same kind as the failure, which is its
+/// [`source`](std::error::Error::source). Readers already see the new
+/// record, so a caller must not treat the publication as not having
+/// happened. Test for it with [`record_published`].
+#[derive(Debug)]
+pub struct NotDurable(io::Error);
+
+impl std::fmt::Display for NotDurable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "record published, but may not survive a crash: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NotDurable {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Mark an error from the durability step after a rename.
+fn not_durable(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), NotDurable(error))
+}
+
+/// Whether an error from a publication came after the new record became
+/// visible, so the record is published but may not survive a crash. False
+/// for every other error: those leave the previous record, or none, in place.
+pub fn record_published(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<NotDurable>())
+}
+
 /// Close the written temporary file and rename it over the record. With
 /// `durable`, sync the directory, so the rename survives a crash.
 #[cfg(not(windows))]
@@ -162,7 +210,9 @@ fn replace(file: File, from: &Path, to: &Path, durable: bool) -> io::Result<()> 
     if durable {
         // The temporary is named inside the record's directory.
         let directory = from.parent().expect("a temporary has a directory");
-        File::open(directory)?.sync_all()?;
+        File::open(directory)
+            .and_then(|directory| directory.sync_all())
+            .map_err(not_durable)?;
     }
     Ok(())
 }
@@ -272,6 +322,9 @@ impl RecordSlot {
     }
 
     /// Atomically publish while excluding conditional cleanup by older owners.
+    ///
+    /// With durable options, this and the other publishing methods can fail
+    /// after the record is published; see [`record_published`].
     pub fn replace(&self, contents: &[u8]) -> io::Result<()> {
         let _lock = self.lock()?;
         publish_record_with(&self.0, contents, self.1)

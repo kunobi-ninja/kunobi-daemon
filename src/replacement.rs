@@ -31,6 +31,12 @@ pub enum Step {
     /// Revalidate selection and application preparation after the live proof.
     Validate,
     /// Atomically select the verified candidate; never return an error after committing.
+    ///
+    /// A durable [`RecordSlot`](crate::RecordSlot) or
+    /// [`publish_record_with`](crate::publish_record_with) can fail after the
+    /// record is visible. When [`record_published`](crate::record_published)
+    /// is true for the error, the candidate is selected: return `Done` and
+    /// report the durability failure some other way, instead of forwarding it.
     Commit,
     /// Start retiring the incumbent. Pending keeps its obligations alive.
     Retire,
