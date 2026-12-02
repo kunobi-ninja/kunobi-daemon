@@ -110,7 +110,9 @@ selection before probing, so a probe that reached the incumbent is never paired
 with a commit that landed while it ran. A fresh accepted probe is the only way to
 report `Current`. Without one, the record decides between `Committed`, which is
 authoritative and must not be rolled back, and `NotCommitted`, which may be
-discarded. The commit budget covers startup. The proof budget starts when a
+discarded. `NotCommitted` also needs a read of the record after the last probe,
+so a commit that lands while that probe runs out the budget is reported as
+`Committed`. The commit budget covers startup. The proof budget starts when a
 round reads the commit and bounds the probes after it. Polling is the default
 wait between rounds; a source that can be woken replaces it without changing
 these rules. A candidate's exit is such a source: `Candidate::exit_handle`
