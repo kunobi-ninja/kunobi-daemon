@@ -51,7 +51,7 @@ cargo run --no-default-features --features wire --example application_messages
 
 ## Typed lifecycle replies
 
-`HEALTH_DETAILS` (bit 4) adds the shared `Health` payload to HEALTH and DRAIN
+`HEALTH_DETAILS` (bit 4, value 16) adds the shared `Health` payload to HEALTH and DRAIN
 responses. Require this bit before decoding that payload. Existing peers that
 only advertise HEALTH retain their original consumer-defined reply format.
 `Health` carries process ID, generation, build, revision, readiness, drain state
@@ -127,8 +127,8 @@ A new client that meets an older server sees that same close as an ordinary
 I/O error, never as a refusal.
 
 Refusals add optional fields to `Hello`; `wire::VERSION` stays 2. The
-cross-version CI job runs the current server in retiring mode against both
-the current and the previous client. It also compiles the released and the
+cross-version CI job builds the current tree and the latest release tag, and
+runs each server in retiring mode against both clients. It also compiles the released and the
 current schema with `protoc` and fails if any released field disappeared or
 changed its type, label or presence, or any message, enum or enum value
 disappeared. Fields, values and messages may be added.
@@ -177,7 +177,7 @@ same command followed by `-- --check`, then `python3 scripts/check-protobuf.py`.
 
 ## Lifecycle subscriptions
 
-`WATCH` is operation 8 with capability bit 32. A client offers the capability
+`WATCH` is operation 8 with capability bit 5 (value 32). A client offers the capability
 without requiring it. `control::WatchClient::connect` returns `None` only when a
 successful handshake does not negotiate WATCH; the application may then poll
 its existing discovery source. Handshake errors, malformed events, and stream

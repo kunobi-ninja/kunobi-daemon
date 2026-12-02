@@ -246,7 +246,7 @@ are separate namespaces. Authenticate peers and validate identity before dispatc
 never downgrade to a legacy protocol after a failed advertised binary handshake.
 
 Peer authentication is one flow on both ends of a connection.
-`local::peer::evidence` reads what the OS reports for the peer: its PID and
+`local::peer::PeerCredentials::credentials` reads what the OS reports for the peer: its PID and
 whether it runs as this user. A `peer::Policy` turns that evidence into a
 consumer-defined grant or a rejection; `SameUser`, `ExpectedProcess` and the
 tiered `First` are built in, and consumers implement the trait for anything
@@ -281,11 +281,11 @@ admitted, rejected, refused and aborted connections. Persistent connections use
 A WATCH subscription ends with its draining event, so it does not hold the
 drain open.
 
-`client::request` (with `client::health` and `client::drain`) is the blocking
-control client built on that flow. Before trusting a reply it requires the
+`client::health` and `client::drain` are the blocking control client built
+on that flow. Before trusting a reply they require the
 peer to run as this user, to be the expected process when the caller passes
 one, and the reply's `Health::process_id` to name that same process, all
-before one deadline. Its `RequestError::is_transient` is true only when nothing
+before one deadline. Their `RequestError::is_transient` is true only when nothing
 accepted the connection yet; any other failure after an advertised binary
 endpoint is final for that attempt and never falls back to a legacy protocol.
 
