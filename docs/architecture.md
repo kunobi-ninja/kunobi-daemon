@@ -90,13 +90,21 @@ it saw exit is not signalled: with SIGCHLD ignored the kernel has reaped it and
 its PID may name another process. On Linux the signal goes through the pidfd;
 elsewhere it goes by PID right after the handle reported the child running.
 
-On Windows, `local::windows::install_session_end_handler` arms CLOSE, LOGOFF
-and SHUTDOWN so a published pipe is not left behind after logoff.
 `local::shutdown_signal` waits for SIGTERM or SIGINT on Unix, and on Windows
-for Tokio's Ctrl+C, close, logoff and shutdown streams. Tokio's console handler
-keeps the process alive while it delivers a session end to a listener, so the
-crate does not register a second handler for that. Handlers are installed
-before the function returns, so an early request is not lost.
+for Tokio's Ctrl+C, Ctrl+Break, close, logoff and shutdown streams. Ctrl+Break
+is the only console event a supervisor can send to one process group, and a
+daemon `DaemonCommand` started runs in its own group with Ctrl+C turned off.
+Handlers are installed before the function returns, so an early request is not
+lost.
+
+Windows ends a process as soon as a console handler returns for close, logoff
+or shutdown. Tokio's handler parks instead while it delivers the event to a
+listener, so the process runs on until it exits or Windows' time limit for the
+event ends it. `local::windows::install_session_end_handler` does the same for
+a process that does not use `shutdown_signal`: its handler sets
+`session_end_requested` and parks. While a `shutdown_signal` future is alive
+it only sets the flag and passes the event on, so the two can be installed in
+either order.
 
 ## Readiness and request admission
 
@@ -392,6 +400,11 @@ reject the pipe because its owner is another user, and `socket::acquire`
 reports the bind's `ACCESS_DENIED` instead of a running service. The squatter still keeps the service from binding until its
 pipe closes.
 
+`local::windows_socket::acquire` and `acquire_tokio` take the pipe name as
+anything that is an `OsStr`, so a `&str` endpoint and a `&Path` holding the
+name both work. A name that is not Unicode is refused with `InvalidInput`
+rather than converted lossily into a different pipe.
+
 Windows `Duplex::connect_once_until` makes one immediate named-pipe attempt;
 `connect_until` owns any retries within the caller's deadline. An occupied
 pipe does not leave a blocking task waiting for a free instance. The listener
@@ -400,6 +413,12 @@ an occupied pipe cannot authenticate its owner, so acquisition retains the
 closing-pipe backoff and then reports the denial instead of claiming a
 same-user peer. A connection that succeeds still undergoes the existing peer
 credential check.
+
+`local::Duplex` fixes the setup sequence on both platforms. `set_read_deadline`
+arms one deadline; until the split, the connection itself reads and writes
+within it. After the split, `local::ReadHalf::clear_read_deadline` on the
+reader ends setup mode for both halves, so code generic over `Duplex` can
+leave it before the byte pump starts.
 
 Use `RecordSlot` when a publication can race an older owner's cleanup. Every
 publisher and conditional remover of that slot must use it. `publish_record` is

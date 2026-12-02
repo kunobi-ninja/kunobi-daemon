@@ -214,10 +214,12 @@ impl ProcessHandle {
 
     /// Complete when the process exits.
     ///
-    /// On Unix this registers the descriptor with the Tokio reactor, so it
-    /// needs a runtime with I/O enabled (`enable_io` or `enable_all`). On
-    /// Windows a thread-pool wait wakes it. Cancelling the future stops only
-    /// this wait.
+    /// Build the runtime with `enable_all`, or with both `enable_io` and
+    /// `enable_time`. On Unix this registers the descriptor with the Tokio
+    /// reactor, which needs I/O. A handle that has only a PID
+    /// ([`Self::is_pid_only`]) polls it with Tokio's timer instead, which needs
+    /// time, and panics without it. On Windows a thread-pool wait wakes it.
+    /// Cancelling the future stops only this wait.
     #[cfg(feature = "async")]
     pub async fn exited(&mut self) -> io::Result<()> {
         match &mut self.source {
@@ -241,6 +243,9 @@ impl ProcessHandle {
     }
 
     /// As [`Self::exited`], giving up at `deadline`. True if it exited.
+    ///
+    /// The deadline is a Tokio timer on every platform, so this always needs
+    /// a runtime with time enabled (`enable_time` or `enable_all`).
     #[cfg(feature = "async")]
     pub async fn exited_until(&mut self, deadline: tokio::time::Instant) -> io::Result<bool> {
         match tokio::time::timeout_at(deadline, self.exited()).await {
