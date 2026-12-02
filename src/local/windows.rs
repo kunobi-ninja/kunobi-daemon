@@ -12,7 +12,7 @@ use std::os::windows::io::{AsHandle, AsRawHandle};
 use std::ptr;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ use interprocess::local_socket::Stream;
 use interprocess::os::windows::named_pipe::{DuplexPipeStream, local_socket, pipe_mode};
 
 use super::{ConnectError, Endpoint};
-use crate::local::Duplex;
+use crate::local::{Duplex, ReadHalf};
 use crate::transport::WriteHalf;
 
 /// Open or create a lock file, refusing a symlink or junction in its place.
@@ -320,19 +320,33 @@ pub struct WindowsWriter {
     setup: Arc<AtomicBool>,
 }
 
-impl WindowsReader {
-    /// Return to normal blocking named-pipe reads for the steady-state pump.
-    /// Restore ordinary unbounded I/O after setup succeeds.
-    pub fn clear_read_deadline(&mut self) {
+impl ReadHalf for WindowsReader {
+    /// Return to ordinary blocking named-pipe reads and writes for the
+    /// steady-state pump. Never fails on Windows.
+    fn clear_read_deadline(&mut self) -> io::Result<()> {
         self.read_deadline = None;
         self.setup.store(false, Ordering::Relaxed);
+        Ok(())
     }
+}
 
-    fn raw_handle(&self) -> *mut c_void {
-        match self.inner.as_ref() {
-            Stream::NamedPipe(pipe) => pipe.as_handle().as_raw_handle(),
-        }
+/// The pipe handle under `stream`, for overlapped I/O with a deadline.
+fn raw_handle(stream: &Stream) -> *mut c_void {
+    match stream {
+        Stream::NamedPipe(pipe) => pipe.as_handle().as_raw_handle(),
     }
+}
+
+/// The time left before the setup `deadline`, or the error once it passed.
+fn setup_time_left(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "named-pipe session establishment timed out",
+            )
+        })
 }
 
 impl Read for WindowsReader {
@@ -340,13 +354,7 @@ impl Read for WindowsReader {
         let Some(deadline) = self.read_deadline else {
             return self.inner.as_ref().read(buf);
         };
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "named-pipe session establishment timed out",
-            ));
-        };
-        read_overlapped(self.raw_handle(), buf, remaining)
+        read_overlapped(raw_handle(&self.inner), buf, setup_time_left(deadline)?)
     }
 }
 
@@ -357,16 +365,40 @@ impl Write for WindowsWriter {
                 .deadline
                 .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
                 .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?;
-            let handle = match self.inner.as_ref() {
-                Stream::NamedPipe(pipe) => pipe.as_handle().as_raw_handle(),
-            };
-            write_overlapped(handle, buf, remaining)
+            write_overlapped(raw_handle(&self.inner), buf, remaining)
         } else {
             self.inner.as_ref().write(buf)
         }
     }
     fn flush(&mut self) -> io::Result<()> {
         self.inner.as_ref().flush()
+    }
+}
+
+/// Before the split, reads and writes honor the setup deadline as the split
+/// halves do: overlapped I/O bounded by it until it is cleared.
+impl Read for WindowsDuplex {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.read_deadline.get() {
+            Some(deadline) => {
+                read_overlapped(raw_handle(&self.stream), buf, setup_time_left(deadline)?)
+            }
+            None => (&self.stream).read(buf),
+        }
+    }
+}
+
+impl Write for WindowsDuplex {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self.read_deadline.get() {
+            Some(deadline) => {
+                write_overlapped(raw_handle(&self.stream), buf, setup_time_left(deadline)?)
+            }
+            None => (&self.stream).write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        (&self.stream).flush()
     }
 }
 
@@ -805,26 +837,62 @@ fn cancel_and_reap(
 
 static SESSION_END: AtomicBool = AtomicBool::new(false);
 
+/// Live [`shutdown_signal`] futures. While one exists, Tokio's console
+/// handler takes close, logoff and shutdown, so [`session_end_handler`] passes
+/// them on to it.
+static SHUTDOWN_LISTENERS: AtomicUsize = AtomicUsize::new(0);
+
 const CTRL_CLOSE_EVENT: u32 = 2;
 const CTRL_LOGOFF_EVENT: u32 = 5;
 const CTRL_SHUTDOWN_EVENT: u32 = 6;
 
+/// Record a session end, then keep the process alive by not returning.
+///
+/// Windows calls console handlers newest first, on a thread it creates for
+/// the event, and ends the process as soon as one returns TRUE for close,
+/// logoff or shutdown. Returning, even after recording the event, would end it before
+/// anything could read [`session_end_requested`]. So this handler parks its
+/// thread for good, as Tokio's does, and the process runs until it exits or
+/// Windows' time limit for the event runs out.
+///
+/// While a [`shutdown_signal`] future is alive it returns FALSE instead,
+/// which passes the event to the next handler, so that Tokio's handler gets
+/// it even when this one was installed later and runs first. Every other
+/// event is passed on too.
 unsafe extern "system" fn session_end_handler(event: u32) -> i32 {
-    if matches!(
+    if !matches!(
         event,
         CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
     ) {
-        SESSION_END.store(true, Ordering::Release);
-        1
-    } else {
-        0
+        return 0;
+    }
+    SESSION_END.store(true, Ordering::Release);
+    if SHUTDOWN_LISTENERS.load(Ordering::Acquire) > 0 {
+        return 0;
+    }
+    loop {
+        std::thread::park();
     }
 }
 
-/// Arm CLOSE/LOGOFF/SHUTDOWN so a published pipe is not left after logoff.
+/// Report a console close, logoff or shutdown through
+/// [`session_end_requested`], for a process that does not wait on
+/// [`shutdown_signal`].
+///
+/// After one of those events the handler sets the flag and holds the process
+/// open: it never returns, so Windows does not end the process the moment the
+/// handler finishes. Poll [`session_end_requested`], clean up, and exit.
+/// Windows still ends the process when its time limit for the event runs out,
+/// about five seconds after a console close.
+///
+/// It works with [`shutdown_signal`] in either order. While a
+/// `shutdown_signal` future is alive, the handler only sets the flag and
+/// passes the event on, so the future still completes. Install it once:
+/// every call registers the handler again.
 pub fn install_session_end_handler() -> io::Result<()> {
-    // SAFETY: `session_end_handler` is process-lifetime and only stores an
-    // atomic, which is safe on the system-created callback thread.
+    // SAFETY: `session_end_handler` is a process-lifetime function that only
+    // touches atomics and parks its own thread, which Windows creates for the
+    // call and which may block.
     if unsafe { SetConsoleCtrlHandler(Some(session_end_handler), 1) } != 0 {
         Ok(())
     } else {
@@ -832,16 +900,40 @@ pub fn install_session_end_handler() -> io::Result<()> {
     }
 }
 
-/// True after CLOSE, LOGOFF or SHUTDOWN once [`install_session_end_handler`] ran,
-/// or once a `shutdown_signal` future completed on one of them.
+/// True after a console close, logoff or shutdown reached
+/// [`install_session_end_handler`]'s handler, or completed a
+/// [`shutdown_signal`] future.
 pub fn session_end_requested() -> bool {
     SESSION_END.load(Ordering::Acquire)
 }
 
-/// Wait for this process to be asked to stop: Ctrl+C, or the console closing,
-/// the user logging off or the system shutting down.
+/// Counts one live [`shutdown_signal`] future.
+#[cfg(feature = "async")]
+struct ShutdownListener;
+
+#[cfg(feature = "async")]
+impl ShutdownListener {
+    fn new() -> Self {
+        SHUTDOWN_LISTENERS.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+#[cfg(feature = "async")]
+impl Drop for ShutdownListener {
+    fn drop(&mut self) {
+        SHUTDOWN_LISTENERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Wait for this process to be asked to stop: Ctrl+C or Ctrl+Break, or the
+/// console closing, the user logging off or the system shutting down.
 ///
-/// This listens to Tokio's console streams for those four events and creates
+/// Ctrl+Break matters for a daemon that `launch::DaemonCommand` started. It
+/// runs in a process group of its own, which turns Ctrl+C off, and
+/// `GenerateConsoleCtrlEvent` can send a process group only Ctrl+Break.
+///
+/// This listens to Tokio's console streams for those five events and creates
 /// them before it returns, so a request that arrives afterwards is not lost
 /// even if the future has not been polled yet. When it completes on a close,
 /// logoff or shutdown it also sets [`session_end_requested`].
@@ -852,22 +944,27 @@ pub fn session_end_requested() -> bool {
 /// until Windows' timeout for the event ends it. With no listener left, Tokio
 /// passes the event on and Windows ends the process as usual.
 ///
-/// This does not use [`install_session_end_handler`]: Tokio's handler is the
-/// only one involved. Tokio registers it once per process and never again, so
-/// if a console change (`FreeConsole`, then `AllocConsole` or `AttachConsole`)
+/// Tokio registers its handler once per process and never again, so if a
+/// console change (`FreeConsole`, then `AllocConsole` or `AttachConsole`)
 /// drops it, these events no longer reach the future.
+/// [`install_session_end_handler`] can be used alongside, installed before or
+/// after this call.
 ///
 /// Call it inside a Tokio runtime.
 #[cfg(feature = "async")]
 pub fn shutdown_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
-    use tokio::signal::windows::{ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
+    use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close, ctrl_logoff, ctrl_shutdown};
     let mut interrupt = ctrl_c()?;
+    let mut brk = ctrl_break()?;
     let mut close = ctrl_close()?;
     let mut logoff = ctrl_logoff()?;
     let mut shutdown = ctrl_shutdown()?;
+    let listener = ShutdownListener::new();
     Ok(async move {
+        let _listener = listener;
         tokio::select! {
             _ = interrupt.recv() => return,
+            _ = brk.recv() => return,
             _ = close.recv() => {}
             _ = logoff.recv() => {}
             _ = shutdown.recv() => {}
@@ -951,6 +1048,60 @@ impl StdioInheritGuard {
 impl Drop for StdioInheritGuard {
     fn drop(&mut self) {
         let _ = self.restore();
+    }
+}
+
+#[cfg(test)]
+mod session_end_tests {
+    use super::*;
+
+    /// Run the handler for `event` on a thread of its own, as Windows does,
+    /// and return what it returned, or `None` if it was still running after
+    /// a while. A handler that never returns is left parked.
+    fn handle(event: u32) -> Option<i32> {
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: the handler only touches atomics and parks its own
+            // thread.
+            let _ = done.send(unsafe { session_end_handler(event) });
+        });
+        returned.recv_timeout(Duration::from_millis(500)).ok()
+    }
+
+    // One test, because the flag and the listener count are process-wide.
+    #[test]
+    fn a_session_end_is_recorded_and_holds_the_process_open_unless_tokio_takes_it() {
+        const CTRL_C_EVENT: u32 = 0;
+        const CTRL_BREAK_EVENT: u32 = 1;
+        // Not a session end: passed on, and not recorded.
+        assert_eq!(handle(CTRL_C_EVENT), Some(0));
+        assert_eq!(handle(CTRL_BREAK_EVENT), Some(0));
+        assert!(!session_end_requested());
+
+        // With a live shutdown_signal future, Tokio's handler gets the event.
+        #[cfg(feature = "async")]
+        {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let shutdown = {
+                let _context = runtime.enter();
+                shutdown_signal().unwrap()
+            };
+            assert_eq!(handle(CTRL_CLOSE_EVENT), Some(0));
+            assert!(session_end_requested());
+            drop(shutdown);
+            SESSION_END.store(false, Ordering::Release);
+        }
+
+        // Returning would let Windows end the process before anything read
+        // the flag, so the handler holds it open.
+        for event in [CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT] {
+            assert_eq!(handle(event), None, "the handler returned for {event}");
+            assert!(session_end_requested());
+            SESSION_END.store(false, Ordering::Release);
+        }
     }
 }
 
@@ -1583,6 +1734,63 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// A listener on a fresh pipe named after `tag`, and the client end
+    /// connected to it, accepted on a thread that then runs `peer`.
+    fn connected_pair(
+        tag: &str,
+        peer: impl FnOnce(interprocess::local_socket::Stream) + Send + 'static,
+    ) -> (WindowsDuplex, std::thread::JoinHandle<()>) {
+        let endpoint = format!("daemon-transport-{tag}-{}", std::process::id());
+        let name = endpoint.as_str().to_ns_name::<GenericNamespaced>().unwrap();
+        let listener = ListenerOptions::new().name(name).create_sync().unwrap();
+        let server = std::thread::spawn(move || peer(listener.accept().unwrap()));
+        (WindowsDuplex::connect(&endpoint).unwrap(), server)
+    }
+
+    #[test]
+    fn generic_code_runs_setup_unsplit_and_leaves_it_after_the_split() {
+        let setup = Duration::from_millis(200);
+        let (duplex, server) = connected_pair("generic-setup", move |peer| {
+            crate::local::test_setup_peer(peer, setup)
+        });
+        crate::local::test_setup_then_steady_state(duplex, setup);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_unsplit_named_pipe_honors_its_setup_deadline() {
+        let (release, wait) = mpsc::channel::<()>();
+        let (mut duplex, server) = connected_pair("unsplit-deadline", move |_peer| {
+            let _ = wait.recv_timeout(Duration::from_secs(5));
+        });
+        duplex
+            .set_read_deadline(Some(Duration::from_millis(100)))
+            .unwrap();
+        let started = Instant::now();
+        let read = duplex.read(&mut [0]).unwrap_err();
+        let write = duplex.write_all(&vec![0; 16 << 20]).unwrap_err();
+        release.send(()).ok();
+        server.join().unwrap();
+        assert_eq!(read.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(write.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn an_unsplit_named_pipe_without_a_deadline_reads_and_writes() {
+        let (mut duplex, server) = connected_pair("unsplit-plain", |mut peer| {
+            let mut request = [0; 5];
+            peer.read_exact(&mut request).unwrap();
+            peer.write_all(&request).unwrap();
+        });
+        duplex.write_all(b"plain").unwrap();
+        duplex.flush().unwrap();
+        let mut echo = [0; 5];
+        duplex.read_exact(&mut echo).unwrap();
+        assert_eq!(&echo, b"plain");
+        server.join().unwrap();
+    }
+
     #[test]
     fn clearing_the_deadline_restores_an_unbounded_steady_state_read() {
         let endpoint = format!("daemon-transport-deadline-clear-{}", std::process::id());
@@ -1610,7 +1818,7 @@ mod tests {
             .unwrap();
         let (mut read, mut write) = transport.split().unwrap();
         handshake(&mut write, &mut read, "windows-test").unwrap();
-        read.clear_read_deadline();
+        read.clear_read_deadline().unwrap();
         send_tx.send(()).unwrap();
 
         // The byte arrives after the old deadline. Receiving it proves the

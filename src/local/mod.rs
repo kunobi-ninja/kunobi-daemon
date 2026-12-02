@@ -35,9 +35,13 @@ pub const RETRY_INTERVAL: Duration = Duration::from_millis(50);
 /// connection setup lived in inherent methods the two adapters drifted: Windows
 /// never grew `connect_once_until`, and it carried its own copies of the budget
 /// and retry interval above. The compiler now compares them.
-pub trait Duplex: Sized + peer::PeerCredentials {
+///
+/// Before [`Self::split`] the connection is itself a byte stream: it
+/// implements `Read` and `Write`, and both honor the deadline from
+/// [`Self::set_read_deadline`].
+pub trait Duplex: Sized + peer::PeerCredentials + io::Read + io::Write {
     /// Receive half owned by the downstream pump.
-    type Reader: io::Read + Send + 'static;
+    type Reader: ReadHalf;
     /// Send half with an explicit half-close operation.
     type Writer: crate::transport::WriteHalf;
 
@@ -83,10 +87,21 @@ pub trait Duplex: Sized + peer::PeerCredentials {
     }
 
     /// Arm or clear one absolute deadline for session establishment.
+    ///
+    /// The deadline bounds reads and writes until it is cleared, here or,
+    /// after [`Self::split`], with [`ReadHalf::clear_read_deadline`].
     fn set_read_deadline(&self, timeout: Option<Duration>) -> io::Result<()>;
 
     /// Split ownership without serializing reads and writes.
     fn split(self) -> io::Result<(Self::Reader, Self::Writer)>;
+}
+
+/// The receive half of a split [`Duplex`].
+pub trait ReadHalf: io::Read + Send + 'static {
+    /// Leave setup mode: end the deadline [`Duplex::set_read_deadline`] armed
+    /// before the split, for this half and for its writer, so the
+    /// steady-state pump reads and writes without one.
+    fn clear_read_deadline(&mut self) -> io::Result<()>;
 }
 
 /// The outcome of trying to own an endpoint. Busy is ownership evidence, never
@@ -158,8 +173,8 @@ pub enum ProcessState {
 
 /// Listener ownership for this platform.
 ///
-/// Both sides now offer `acquire` under `local`, returning a blocking listener.
-/// Only Windows also offers `acquire_tokio`: a named pipe needs the Tokio
+/// Both sides now offer `acquire` under `local`, returning a blocking listener,
+/// and both accept an [`Endpoint`]. Only Windows also offers `acquire_tokio`: a named pipe needs the Tokio
 /// wrapper chosen at creation, while a Unix descriptor converts to one
 /// afterwards, so asking this crate to do it would pull `interprocess` into
 /// every Unix build to save the caller two lines.
@@ -266,6 +281,49 @@ pub mod unix_socket;
 #[cfg(windows)]
 pub mod windows;
 
+/// Drive a connection through setup and into the steady state using only the
+/// [`Duplex`] and [`ReadHalf`] traits, as generic code does. The peer answers
+/// `hello\n` with `ready\n`, then echoes `steady\n` once it has waited past
+/// the setup deadline.
+#[cfg(test)]
+fn test_setup_then_steady_state<D: Duplex>(mut connection: D, setup: Duration) {
+    use io::{Read, Write};
+    connection.set_read_deadline(Some(setup)).unwrap();
+    // Unsplit, the connection is a stream bounded by the setup deadline.
+    connection.write_all(b"hello\n").unwrap();
+    connection.flush().unwrap();
+    let mut reply = [0; 6];
+    connection.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"ready\n");
+    let (mut read, mut write) = connection.split().unwrap();
+    read.clear_read_deadline().unwrap();
+    // The peer answers only after the old deadline, so this read and write
+    // succeed only because setup mode ended.
+    write.write_all(b"steady\n").unwrap();
+    let mut echo = [0; 7];
+    read.read_exact(&mut echo).unwrap();
+    assert_eq!(&echo, b"steady\n");
+}
+
+/// The peer side of [`test_setup_then_steady_state`].
+#[cfg(test)]
+fn test_setup_peer(mut peer: impl io::Read + io::Write, setup: Duration) {
+    let mut hello = [0; 6];
+    peer.read_exact(&mut hello).unwrap();
+    assert_eq!(&hello, b"hello\n");
+    peer.write_all(b"ready\n").unwrap();
+    peer.flush().unwrap();
+    let mut steady = [0; 7];
+    peer.read_exact(&mut steady).unwrap();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "The reply must arrive after the cleared setup deadline has passed."
+    )]
+    std::thread::sleep(setup + Duration::from_millis(100));
+    peer.write_all(&steady).unwrap();
+    peer.flush().unwrap();
+}
+
 #[cfg(test)]
 fn test_handshake(write: &mut impl io::Write, read: &mut impl io::Read, _: &str) -> io::Result<()> {
     write.write_all(b"hello\n")?;
@@ -362,6 +420,19 @@ mod connect_error_tests {
         struct StartsAfterOneAttempt;
         impl PeerCredentials for StartsAfterOneAttempt {
             fn credentials(&self) -> io::Result<crate::peer::Credentials> {
+                unreachable!()
+            }
+        }
+        impl io::Read for StartsAfterOneAttempt {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                unreachable!()
+            }
+        }
+        impl io::Write for StartsAfterOneAttempt {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                unreachable!()
+            }
+            fn flush(&mut self) -> io::Result<()> {
                 unreachable!()
             }
         }

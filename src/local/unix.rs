@@ -11,7 +11,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use super::{ConnectError, Endpoint};
-use crate::local::Duplex;
+use crate::local::{Duplex, ReadHalf};
 use crate::transport::WriteHalf;
 
 /// A Unix connection whose setup deadline is shared by its independent halves.
@@ -464,6 +464,13 @@ pub(crate) fn interrupt_process_group(pgid: u32) -> io::Result<()> {
 /// exec back to the parent through a close-on-exec pipe of its own; closing it
 /// before exec would make a missing binary look like a successful spawn.
 ///
+/// Each call adds its hook to `command`, so a `Command` spawned this way
+/// more than once runs the hook once per call. A hook that finds the child
+/// already leading its own session leaves it there. A child that
+/// `CommandExt::process_group(0)` made a group leader first returns to the
+/// caller's group, which a group leader must leave before `setsid` accepts
+/// it; its new session's group then has its PID, as that option asked.
+///
 /// Child waiting is handled as in [`spawn_with_child_waiting`].
 pub fn spawn_in_new_session(
     command: &mut std::process::Command,
@@ -491,13 +498,10 @@ fn in_new_session(command: &mut std::process::Command, keep: Option<RawFd>) {
     // Computed here, in the parent: getrlimit is not on the async-signal-safe
     // list, and the child may only make such calls between fork and exec.
     let descriptor_limit = descriptor_limit();
+    // SAFETY: getpgrp takes no arguments and cannot fail.
+    let caller_group = unsafe { libc::getpgrp() };
     let prepare = move || {
-        // SAFETY: setsid takes no arguments and only changes the calling
-        // process's own session and process group. It cannot fail with EPERM
-        // here: a freshly forked child is never a process group leader.
-        if unsafe { libc::setsid() } == -1 {
-            return Err(io::Error::last_os_error());
-        }
+        enter_new_session(caller_group)?;
         mark_inherited_descriptors_cloexec(descriptor_limit);
         if let Some(fd) = keep {
             // SAFETY: F_SETFD with no flags only clears close-on-exec on this
@@ -508,12 +512,49 @@ fn in_new_session(command: &mut std::process::Command, keep: Option<RawFd>) {
         Ok(())
     };
     // SAFETY: the hook runs in the forked child between fork and exec. It
-    // calls only setsid, close_range (Linux) and fcntl, which are
-    // async-signal-safe, and builds an `io::Error` from errno, which does not
-    // allocate. It touches no memory shared with the parent.
+    // calls only setsid, getpid, getsid, getpgrp, setpgid, close_range
+    // (Linux) and fcntl, and builds an `io::Error` from errno, which does not
+    // allocate. All but getsid are async-signal-safe; getsid is a bare system
+    // call on Linux and macOS that takes no lock. It touches no memory shared
+    // with the parent.
     unsafe {
         command.pre_exec(prepare);
     }
+}
+
+/// Make this forked child lead a new session. Runs between fork and exec.
+///
+/// `setsid` refuses a process group leader with EPERM. A child is one only if
+/// an earlier hook on the same `Command` already made it a session leader, or
+/// if `process_group(0)` made it lead a group of its own. The first is the
+/// outcome wanted. The second returns to `caller_group`, which is in this
+/// child's session, and tries again.
+fn enter_new_session(caller_group: libc::pid_t) -> io::Result<()> {
+    // SAFETY: setsid takes no arguments and only changes the calling
+    // process's own session and process group.
+    if unsafe { libc::setsid() } != -1 {
+        return Ok(());
+    }
+    let refused = io::Error::last_os_error();
+    if refused.raw_os_error() != Some(libc::EPERM) {
+        return Err(refused);
+    }
+    // SAFETY: getpid, getsid and getpgrp only read IDs of the calling
+    // process; 0 names the calling process.
+    let (pid, session, group) = unsafe { (libc::getpid(), libc::getsid(0), libc::getpgrp()) };
+    if session == pid {
+        return Ok(());
+    }
+    if group != pid {
+        return Err(refused);
+    }
+    // SAFETY: setpgid only moves the calling process (0) into `caller_group`,
+    // the group of the parent that forked it, so the group is in this
+    // process's session.
+    checked(unsafe { libc::setpgid(0, caller_group) })?;
+    // SAFETY: as for the first setsid call. The child no longer leads a
+    // group, so this one can succeed.
+    checked(unsafe { libc::setsid() }).map(drop)
 }
 
 /// A libc call's result, or the error it set. Only -1 reports failure.
@@ -809,9 +850,10 @@ pub struct UnixReader {
     setup: Arc<Setup>,
 }
 
-impl UnixReader {
-    /// Return to ordinary blocking reads before entering the byte pump.
-    pub fn clear_read_deadline(&mut self) -> io::Result<()> {
+impl ReadHalf for UnixReader {
+    /// Return to ordinary blocking reads and writes before entering the byte
+    /// pump.
+    fn clear_read_deadline(&mut self) -> io::Result<()> {
         let _transition = self
             .setup
             .transition
@@ -1006,6 +1048,19 @@ mod tests {
         read.read_to_end(&mut bytes).unwrap();
         assert_eq!(bytes, b"final response");
         read.clear_read_deadline().unwrap();
+    }
+
+    #[test]
+    fn generic_code_runs_setup_unsplit_and_leaves_it_after_the_split() {
+        let setup = Duration::from_millis(200);
+        let (stream, peer) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || crate::local::test_setup_peer(peer, setup));
+        let duplex = UnixDuplex {
+            stream,
+            read_deadline: Cell::new(None),
+        };
+        crate::local::test_setup_then_steady_state(duplex, setup);
+        peer.join().unwrap();
     }
 
     #[test]
@@ -1452,11 +1507,10 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
     }
 
-    #[test]
-    fn a_new_session_child_leads_its_own_session_and_process_group() {
-        let mut command = std::process::Command::new("sleep");
-        command.arg("30");
-        let mut child = spawn_in_new_session(&mut command).unwrap();
+    /// Spawn `command` in a new session and check that the child leads its
+    /// own session and process group.
+    fn assert_spawns_a_session_leader(command: &mut std::process::Command) {
+        let mut child = spawn_in_new_session(command).unwrap();
         let pid = child.id() as i32;
         // SAFETY: both only read the session and group IDs of a live PID
         // (our child, not yet waited) and of this process (0).
@@ -1467,6 +1521,34 @@ mod tests {
         assert_eq!(child_sid, pid, "not a session leader");
         assert_eq!(child_pgid, pid, "not a process group leader");
         assert_ne!(child_sid, own_sid, "still in the caller's session");
+    }
+
+    #[test]
+    fn a_new_session_child_leads_its_own_session_and_process_group() {
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        assert_spawns_a_session_leader(&mut command);
+    }
+
+    #[test]
+    fn a_command_spawned_in_a_new_session_twice_starts_both_children() {
+        // Each spawn adds a hook, so the second child ran setsid twice and the
+        // second call failed with EPERM.
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30");
+        assert_spawns_a_session_leader(&mut command);
+        assert_spawns_a_session_leader(&mut command);
+        assert_spawns_a_session_leader(&mut command);
+    }
+
+    #[test]
+    fn a_command_with_its_own_process_group_still_gets_a_new_session() {
+        // process_group(0) runs before the hook and makes the child a group
+        // leader, which setsid refuses with EPERM.
+        use std::os::unix::process::CommandExt;
+        let mut command = std::process::Command::new("sleep");
+        command.arg("30").process_group(0);
+        assert_spawns_a_session_leader(&mut command);
     }
 
     #[test]

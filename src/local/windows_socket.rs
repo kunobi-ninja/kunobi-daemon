@@ -1,6 +1,6 @@
 //! Named-pipe ownership with an explicit local owner ACL.
+use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
 use std::time::Duration;
 
 use super::Duplex;
@@ -131,22 +131,44 @@ fn bind<L>(
     }
 }
 
+/// The pipe name `endpoint` gives, refused with `InvalidInput` unless it is
+/// Unicode.
+///
+/// A lossy conversion would bind a different name from the one clients
+/// connect to. [`crate::local::Endpoint`] is `str` on Windows, and taking
+/// `AsRef<OsStr>` lets callers that hold a `&Path` keep passing it.
+fn endpoint_name(endpoint: &OsStr) -> Result<&str, BindError> {
+    endpoint.to_str().ok_or_else(|| {
+        BindError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a named-pipe endpoint must be Unicode",
+        ))
+    })
+}
+
 /// Bind a local pipe, blocking, as the Unix side does.
+///
+/// `endpoint` is the pipe name, a [`crate::local::Endpoint`]; a `&Path`
+/// holding the same name is accepted too. A name that is not Unicode is an
+/// `InvalidInput` error.
 ///
 /// Every instance interprocess creates is opened `FILE_FLAG_OVERLAPPED`
 /// regardless, so this differs from [`acquire_tokio`] only in which listener
 /// wrapper owns the handle, not in how the pipe is created.
-pub fn acquire(endpoint: &Path) -> Result<Bound<interprocess::local_socket::Listener>, BindError> {
-    let endpoint = endpoint.to_string_lossy();
+pub fn acquire(
+    endpoint: impl AsRef<OsStr>,
+) -> Result<Bound<interprocess::local_socket::Listener>, BindError> {
+    let endpoint = endpoint_name(endpoint.as_ref())?;
     // Checked once so a bad name or descriptor is reported, not retried.
-    options(&endpoint)?;
-    bind(&endpoint, || match options(&endpoint) {
+    options(endpoint)?;
+    bind(endpoint, || match options(endpoint) {
         Ok(options) => options.create_sync(),
         Err(BindError::Io(error)) => Err(error),
     })
 }
 
-/// Bind the same pipe for a Tokio accept loop.
+/// Bind the same pipe for a Tokio accept loop. `endpoint` is read as in
+/// [`acquire`].
 ///
 /// Async because a bind that meets a listener still closing waits for it
 /// (at most the few hundred milliseconds in `CLOSING_PIPE_BACKOFF`), and that
@@ -154,9 +176,9 @@ pub fn acquire(endpoint: &Path) -> Result<Bound<interprocess::local_socket::List
 /// driver enabled.
 #[cfg(feature = "local-async")]
 pub async fn acquire_tokio(
-    endpoint: &Path,
+    endpoint: impl AsRef<OsStr>,
 ) -> Result<Bound<interprocess::local_socket::tokio::Listener>, BindError> {
-    let endpoint = endpoint.to_string_lossy().into_owned();
+    let endpoint = endpoint_name(endpoint.as_ref())?.to_owned();
     options(&endpoint)?;
     let mut retries_used = 0;
     loop {
@@ -331,7 +353,7 @@ mod tests {
     #[test]
     fn a_busy_owner_probe_fails_without_claiming_an_unverified_peer() {
         let (result, elapsed) = with_busy_pipe("busy-owner", |name| {
-            acquire(Path::new(&name))
+            acquire(std::path::Path::new(&name))
                 .map(|_| ())
                 .map_err(|BindError::Io(error)| error.raw_os_error())
         });
@@ -348,7 +370,7 @@ mod tests {
                 .build()
                 .unwrap();
             let result = runtime
-                .block_on(acquire_tokio(Path::new(&name)))
+                .block_on(acquire_tokio(std::path::Path::new(&name)))
                 .map(|_| ())
                 .map_err(|BindError::Io(error)| error.raw_os_error());
             drop(runtime);
@@ -383,7 +405,7 @@ mod tests {
         let Some(_squatter) = super::super::windows::test_pipes::squatted_listener(&name) else {
             return;
         };
-        let result = acquire(Path::new(&name))
+        let result = acquire(&name)
             .map(|_| ())
             .map_err(|BindError::Io(error)| error.raw_os_error());
         assert_eq!(result, Err(Some(ERROR_ACCESS_DENIED)));
@@ -392,25 +414,54 @@ mod tests {
     #[test]
     fn a_live_pipe_owner_excludes_another_listener_and_drop_releases_it() {
         let name = unique_name("owner");
-        let endpoint = Path::new(&name);
+        let endpoint: &crate::local::Endpoint = &name;
         let Bound::Won(owner) = acquire(endpoint).unwrap() else {
             panic!("first owner")
         };
-        assert!(matches!(acquire(endpoint).unwrap(), Bound::AlreadyRunning));
-        let other_name = format!("{name}-other");
+        // A `&Path` holding the same name names the same pipe.
         assert!(matches!(
-            acquire(Path::new(&other_name)).unwrap(),
-            Bound::Won(_)
+            acquire(std::path::Path::new(endpoint)).unwrap(),
+            Bound::AlreadyRunning
         ));
+        let other_name = format!("{name}-other");
+        assert!(matches!(acquire(&other_name).unwrap(), Bound::Won(_)));
         drop(owner);
         assert!(matches!(acquire(endpoint).unwrap(), Bound::Won(_)));
+    }
+
+    #[test]
+    fn a_name_that_is_not_unicode_is_refused_rather_than_altered() {
+        // It was converted lossily, so the listener bound a name with U+FFFD
+        // in place of the unpaired surrogate, which no client asked for.
+        use std::os::windows::ffi::OsStringExt;
+        let unique = unique_name("not-unicode");
+        let mut wide: Vec<u16> = unique.encode_utf16().collect();
+        wide.push(0xD800);
+        let name = std::ffi::OsString::from_wide(&wide);
+        let Err(BindError::Io(error)) = acquire(&name) else {
+            panic!("a name that is not Unicode must be refused")
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let lossy = name.to_string_lossy().into_owned();
+        assert!(matches!(acquire(&lossy).unwrap(), Bound::Won(_)));
+    }
+
+    #[cfg(feature = "local-async")]
+    #[tokio::test]
+    async fn the_tokio_acquisition_refuses_a_name_that_is_not_unicode() {
+        use std::os::windows::ffi::OsStringExt;
+        let name = std::ffi::OsString::from_wide(&[u16::from(b'x'), 0xDC00]);
+        let Err(BindError::Io(error)) = acquire_tokio(name).await else {
+            panic!("a name that is not Unicode must be refused")
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[cfg(feature = "local-async")]
     #[tokio::test]
     async fn the_tokio_acquisition_contends_with_the_blocking_one_for_the_same_endpoint() {
         let name = unique_name("tokio-owner");
-        let endpoint = Path::new(&name);
+        let endpoint = name.as_str();
         let Bound::Won(owner) = acquire_tokio(endpoint).await.unwrap() else {
             panic!("first owner")
         };

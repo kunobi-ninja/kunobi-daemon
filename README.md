@@ -38,7 +38,9 @@ a runtime. `wire-async` adds the async protocol and control handler.
 `local-async` adds the shared accept loop and the Tokio Windows listener
 with an explicit local-owner ACL.
 With `local` and `async` together, `local::ProcessHandle` can also wait for an
-exit on a Tokio runtime; on Unix that runtime needs I/O enabled.
+exit on a Tokio runtime. Build that runtime with `enable_all`: on Unix the
+wait needs I/O, a handle that only has a PID polls with Tokio's timer, and
+`exited_until` always uses the timer.
 `launch` is the client-side start recipe on top of `local`. A daemon that only
 binds does not enable it.
 
@@ -79,7 +81,8 @@ daemon that never runs as one can treat a record naming PID 1 as corrupt.
 worth repeating: a missing or refusing endpoint, a peer that left (reset, end
 of stream or broken pipe) or a passed deadline. `ConnectError::is_transient`
 uses the same list. With `async`, `local::shutdown_signal` completes on SIGTERM
-or SIGINT, and on Windows on Ctrl+C, console close, logoff or shutdown.
+or SIGINT, and on Windows on Ctrl+C, Ctrl+Break, console close, logoff or
+shutdown.
 
 ## Knowing when a started daemon is ready
 
