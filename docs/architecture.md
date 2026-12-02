@@ -273,12 +273,30 @@ owner. A named pipe reports the other end's PID, the client to a server and
 the server to a client. A server reads its client's user from the connection
 itself by impersonating the client. Windows records that context from the
 last message the server read, so until the server has read from a client
-under dynamic context tracking there is none, and the server falls back to opening the client's
-PID, as a client always does for its server. A lookup by PID can describe an
-unrelated process when the peer has exited while another process holds its
-handle and the PID was reused. `Credentials::user_evidence` says which check
-answered, so a policy can require the connection's own. On every platform a
-passed or inherited descriptor carries the connection to another process.
+under dynamic context tracking there is none, and the server falls back to
+opening the client's PID. A lookup by PID can describe an unrelated process
+when the peer has exited while another process holds its handle and the PID
+was reused. `Credentials::user_evidence` says which check answered, so a
+policy can require the connection's own.
+
+A client starts from the pipe, not the PID. Any local user can create a pipe
+of any name, and a squatter could create one from a short-lived process and
+wait for one of the victim's processes to reuse that PID. The client reads
+the pipe's owner through its own handle, with `GetSecurityInfo`. Windows sets
+the owner from the token that created the pipe's first instance, and a token
+can only assign an owner it holds. An owner that is this process's token user
+or its token's default owner is the same user; an elevated administrator's
+objects can be owned by the Administrators group instead of the user. An
+owner that is the Administrators group or LocalSystem is what an elevated
+process or a service leaves, seen by a client that is not elevated, so the
+client then looks the server up by PID and reports `PidLookup`. Only a
+process that can already act as an administrator can create such a pipe. Any
+other owner is another user. A failed owner query is an error, never a
+fallback to the PID. The owner names who created the pipe, not the process
+serving this instance;
+SYSTEM and administrators may add instances to a pipe `socket::acquire`
+created. On every platform a passed or inherited descriptor carries the
+connection to another process.
 
 Byte counters and receipt boundaries do not establish exactly-once application
 execution. A relay may reconnect a transport; the application decides how to rebuild
@@ -322,11 +340,15 @@ runtime. `ServiceIdentity::paths` does the same for `control.sock`. Bind and
 connect check again; an endpoint too long to address fails at once with
 `ConnectError::EndpointTooLong` instead of being retried until the deadline.
 
-Named pipes share one namespace across the machine, so a pipe named only after
-the service could be created first by another user. `local::pipe_name` builds a
+Named pipes share one namespace across the machine. `local::pipe_name` builds a
 Windows pipe name from the user SID in this process's token, never from the
 environment, and the service's UUID, profile, instance and endpoint name. The
-name is checked against the 256-character pipe path when it is built.
+name is checked against the 256-character pipe path when it is built. The SID
+keeps users' names apart but does not reserve them: another user can still
+create the pipe first. Unless that user can act as an administrator, clients
+reject the pipe because its owner is another user, and `socket::acquire`
+reports the bind's `ACCESS_DENIED` instead of a running service. The squatter still keeps the service from binding until its
+pipe closes.
 
 Windows `Duplex::connect_once_until` makes one immediate named-pipe attempt;
 `connect_until` owns any retries within the caller's deadline. An occupied

@@ -79,13 +79,17 @@ impl Credentials {
 #[non_exhaustive]
 pub enum UserEvidence {
     /// The user the OS recorded for the connection itself: the Unix kernel's
-    /// peer credentials, or a named-pipe client's own security context.
+    /// peer credentials, a named-pipe client's own security context, or, for
+    /// a named-pipe client checking its server, the owner of the pipe.
     Connection,
-    /// The user of the process that has the connection's peer PID. If the peer
-    /// has exited while another process holds its end, a process that reused
-    /// the PID is checked instead. A Windows client checking its server gets
-    /// this, and so does a server that has not yet read from a client under
-    /// dynamic context tracking.
+    /// The user of the process that has the connection's peer PID. This is
+    /// weaker than [`Self::Connection`]: if the peer has exited while another
+    /// process holds its end, a process that reused the PID is checked
+    /// instead. Only Windows gives this: to a server whose client allows only
+    /// anonymous impersonation or has not been read from yet under dynamic
+    /// context tracking, and to a client whose server's pipe the
+    /// Administrators group or LocalSystem owns, as when the server is
+    /// elevated and the client is not.
     PidLookup,
 }
 
