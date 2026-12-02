@@ -307,11 +307,30 @@ Opening it while connected narrows that window; it does not prove the PID still
 names the original peer. Where no event exists (Linux before 5.3,
 a seccomp policy that refuses `pidfd_open`, FreeBSD for another user's process),
 the handle falls back to checking the PID and reports that it did.
-`process_state` answers once for a PID on the same mechanism. Unix listener acquisition secures the parent directory before
-binding, then sets the socket to 0600 without changing the process-wide umask.
-A persistent bind lock serializes stale-socket recovery and inode-checked cleanup.
-Only a refused connection to an actual socket permits reclaiming that endpoint.
-Permission errors, busy listeners and unrelated files do not authorize removal.
+`process_state` answers once for a PID on the same mechanism.
+
+Unix listener acquisition creates missing parent directories as 0700 and
+leaves the mode of an existing one alone, so binding `/run/x.sock` as root does
+not close `/run` to everyone. The socket is 0600 before another user could
+connect, without changing the process-wide umask. In a directory only the owner
+can enter it is bound in place. Otherwise it is bound in a fresh 0700 directory
+beside the final path and hard-linked into place, and a link never replaces an
+existing file.
+
+A persistent bind lock serializes stale-socket recovery and guarded cleanup.
+An existing socket is reclaimed only when a stream connection is refused and a
+datagram connection is refused too. The second check matters on macOS and the
+BSDs, which refuse a stream connection to a live listener whose accept queue is
+full just as they refuse one to a dead socket. A datagram connection fails with
+`EPROTOTYPE` while any stream socket is still bound to the file, so busy
+listeners do not authorize removal. The evidence is the kernel's, and it holds
+whether or not the owner keeps a `SocketGuard`. Permission errors and unrelated
+files do not authorize removal either.
+
+A `SocketGuard` removes the socket on drop only if the file still has the
+device, inode and times it recorded. Capture sets the modification time to the
+current time, so a successor's socket that reuses the inode number, as ext4 and
+XFS commonly do, does not match.
 
 A Unix socket path fits in 103 bytes on macOS and 107 on Linux, and the OS
 reports an overflow only as an invalid argument. `socket_path` checks it where
@@ -386,8 +405,8 @@ whether to adopt it. The answer, for now, is no.
 
 - **The bind is the election.** `unix_socket::acquire` and `windows_socket::acquire`
   decide which process runs by who holds the path, and stale-socket recovery may
-  reclaim a path only after a refused connection under the bind lock. With a
-  shared path the owner changes without a bind, so a successor that dies after
+  reclaim a path only once no socket is bound to it, checked under the bind
+  lock. With a shared path the owner changes without a bind, so a successor that dies after
   receiving the listener leaves a path no live process owns, and recovery has to
   tell "handed over" from "abandoned". Per-generation paths keep one owner per
   path for its whole life.
