@@ -62,8 +62,12 @@ through a scheduled task or a service, is the only way around it.
 Linux, a kqueue on macOS and the BSDs, a process handle on Windows. It follows
 the process it was opened on, not its PID, and offers blocking and async waits
 with deadlines. `launch::DaemonChild::wait_until_live` uses it to end a startup
-wait as soon as the daemon dies. On Linux before 5.3 the handle falls back to
-checking the PID, and says so.
+wait as soon as the daemon fails. A daemon that exits with code zero may have
+lost the bind election before the winner serves, so the probes go on until the
+deadline. `DaemonChild::kill` and an unselected `Candidate` use the handle too:
+a daemon it saw exit is not signalled, since in a process that ignores SIGCHLD
+its PID may already name another process. On Linux before 5.3 the handle falls
+back to checking the PID, and says so.
 
 `local::process_state` answers once for a PID: alive, exited or unknown. It
 never folds an access-denied query into either answer. Alive describes the PID,
@@ -108,8 +112,10 @@ if let Ok(Some(mut notifier)) = unsafe { Notifier::from_env() } {
 
 Each message restarts the launcher's silence bound, so a slow start that keeps
 reporting progress is not cut off. A daemon that exits or closes the channel
-before `ready` is reported as `NotReady::Died` at once. A malformed message
-fails the wait. `selection::Evidence` users wrap their evidence in
+before `ready` is reported as `NotReady::Died` at once. A daemon that lost the
+bind election exits too, possibly before the winner serves, so a launcher that
+may race others follows `Died` with `DaemonChild::wait_until_live`. A malformed
+message fails the wait. `selection::Evidence` users wrap their evidence in
 `readiness::channel::Signaled`, which wakes each round on the channel instead
 of a poll interval and keeps the selection rules: only a fresh probe reports a
 candidate current.

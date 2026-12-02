@@ -172,7 +172,8 @@ fn spawn_when_free(
 /// thread, which waits on a channel instead. A child whose exit cannot be
 /// observed is killed and reaped too, never dropped still running.
 fn reap(mut child: Child, limit: Instant) -> io::Result<ExitStatus> {
-    let stopped = match exits_by(&mut child, limit) {
+    let mut exit = watch(&child);
+    let stopped = match exits_by(&mut child, &mut exit, limit) {
         Ok(true) => return child.wait(),
         Ok(false) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -180,28 +181,36 @@ fn reap(mut child: Child, limit: Instant) -> io::Result<ExitStatus> {
         )),
         Err(error) => Err(error),
     };
-    let _ = child.kill();
+    let _ = kill(&mut child, &mut exit);
     child.wait()?;
     stopped
 }
 
-/// Whether `child` exits by `limit`, told by the OS when it does.
+/// The child's exit handle, or `None` if it could not be opened, for example
+/// for want of a descriptor. The child is then asked directly.
 #[cfg(feature = "local")]
-fn exits_by(child: &mut Child, limit: Instant) -> io::Result<bool> {
-    let opened = crate::local::ProcessHandle::for_child(child);
-    exits_by_watching(child, opened, limit)
+type Exit = Option<crate::local::ProcessHandle>;
+/// Without the `local` feature there is no exit handle.
+#[cfg(not(feature = "local"))]
+struct Exit;
+
+#[cfg(feature = "local")]
+fn watch(child: &Child) -> Exit {
+    crate::local::ProcessHandle::for_child(child).ok()
 }
 
-/// [`exits_by`] with the result of opening the child's exit handle. A handle
-/// that could not be opened, for example for want of a descriptor, leaves
-/// the child to be asked directly.
+#[cfg(not(feature = "local"))]
+use unwatched as watch;
+
+#[cfg(not(feature = "local"))]
+fn unwatched(_child: &Child) -> Exit {
+    Exit
+}
+
+/// Whether `child` exits by `limit`, told by the OS when it does.
 #[cfg(feature = "local")]
-fn exits_by_watching(
-    child: &mut Child,
-    opened: io::Result<crate::local::ProcessHandle>,
-    limit: Instant,
-) -> io::Result<bool> {
-    crate::local::wait_child(|| child.try_wait(), opened.ok().as_mut(), limit)
+fn exits_by(child: &mut Child, exit: &mut Exit, limit: Instant) -> io::Result<bool> {
+    crate::local::wait_child(|| child.try_wait(), exit.as_mut(), limit)
 }
 
 #[cfg(not(feature = "local"))]
@@ -211,8 +220,23 @@ use polled_exit_by as exits_by;
 /// exit event, and the standard library has no timed wait for a child, so
 /// this asks the child with a growing pause.
 #[cfg(not(feature = "local"))]
-fn polled_exit_by(child: &mut Child, limit: Instant) -> io::Result<bool> {
+fn polled_exit_by(child: &mut Child, _exit: &mut Exit, limit: Instant) -> io::Result<bool> {
     crate::backoff::poll(|| Ok(child.try_wait()?.is_some()), Some(limit))
+}
+
+/// Kill `child`, unless its exit handle saw it exit: see
+/// `local::kill_child`. Without `local` this kills by PID.
+#[cfg(feature = "local")]
+fn kill(child: &mut Child, exit: &mut Exit) -> io::Result<()> {
+    crate::local::kill_child(|| child.kill(), exit.as_mut())
+}
+
+#[cfg(not(feature = "local"))]
+use pid_kill as kill;
+
+#[cfg(not(feature = "local"))]
+fn pid_kill(child: &mut Child, _exit: &mut Exit) -> io::Result<()> {
+    child.kill()
 }
 
 pub(crate) fn prefault_all(paths: impl IntoIterator<Item = impl AsRef<Path>>) {
@@ -246,22 +270,46 @@ mod tests {
     #[cfg(feature = "local")]
     #[test]
     fn a_child_whose_exit_handle_cannot_be_opened_is_still_waited_for() {
-        let failed = || Err(io::Error::other("out of descriptors"));
         let mut exits = Command::new("/bin/sh")
             .args(["-c", "exit 4"])
             .spawn()
             .unwrap();
         let started = Instant::now();
         let deadline = started + Duration::from_secs(30);
-        assert!(exits_by_watching(&mut exits, failed(), deadline).unwrap());
+        assert!(exits_by(&mut exits, &mut None, deadline).unwrap());
         assert!(started.elapsed() < Duration::from_secs(20));
         assert_eq!(exits.wait().unwrap().code(), Some(4));
 
         let mut runs = Command::new("/bin/sleep").arg("30").spawn().unwrap();
         let deadline = Instant::now() + Duration::from_millis(50);
-        assert!(!exits_by_watching(&mut runs, failed(), deadline).unwrap());
-        runs.kill().unwrap();
-        runs.wait().unwrap();
+        assert!(!exits_by(&mut runs, &mut None, deadline).unwrap());
+        kill(&mut runs, &mut None).unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(runs.wait().unwrap().signal(), Some(libc::SIGKILL));
+    }
+
+    /// The reaper kills only a child its exit handle has not seen exit.
+    #[cfg(feature = "local")]
+    #[test]
+    fn a_child_whose_exit_was_seen_is_not_killed() {
+        let mut exits = Command::new("/bin/sh")
+            .args(["-c", "exit 4"])
+            .spawn()
+            .unwrap();
+        let mut exit = watch(&exits);
+        assert!(exit.is_some());
+        let deadline = Instant::now() + Duration::from_secs(30);
+        assert!(exits_by(&mut exits, &mut exit, deadline).unwrap());
+        kill(&mut exits, &mut exit).unwrap();
+        assert_eq!(exits.wait().unwrap().code(), Some(4));
+
+        let mut runs = Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let mut exit = watch(&runs);
+        kill(&mut runs, &mut exit).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(exits_by(&mut runs, &mut exit, deadline).unwrap());
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(runs.wait().unwrap().signal(), Some(libc::SIGKILL));
     }
 
     #[cfg(target_os = "linux")]

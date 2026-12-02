@@ -77,6 +77,18 @@ disagree, the kernel is right.
 stderr for shims whose protocol owns those streams. Windows inherit of the
 caller's pipes is suppressed around spawn (`StdioInheritGuard`).
 
+A daemon that loses the election exits, and it can do so before the winner
+serves: the election is decided when the winner takes the bind lock, before it
+binds. `DaemonChild::wait_until_live` therefore ends early only on a failed
+exit (a nonzero code or a signal). After exit code zero, or a status the kernel
+discarded because SIGCHLD is ignored, it keeps probing until the deadline.
+
+Killing a child the crate started (`DaemonChild::kill`, an unselected
+`Candidate`, a runaway warmup child) first asks the child's exit handle. A child
+it saw exit is not signalled: with SIGCHLD ignored the kernel has reaped it and
+its PID may name another process. On Linux the signal goes through the pidfd;
+elsewhere it goes by PID right after the handle reported the child running.
+
 On Windows, `local::windows::install_session_end_handler` arms CLOSE, LOGOFF
 and SHUTDOWN so a published pipe is not left behind after logoff.
 `local::shutdown_signal` waits for SIGTERM or SIGINT on Unix, and on Windows

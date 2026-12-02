@@ -578,7 +578,10 @@ impl Notifier {
 ///
 /// A fresh proof wins over a dead channel: when another instance won the
 /// endpoint and the daemon this launcher started exited, a probe that reaches
-/// the winner still reports it current.
+/// the winner still reports it current. The losing daemon can exit before the
+/// winner serves, though, and a probe that fails then ends the wait with
+/// [`NotReady::Died`]. Where launchers race for the endpoint, treat that error
+/// as a reason to probe again, not as proof that nothing serves.
 ///
 /// The selection's commit budget still bounds the total wait. With a channel
 /// it can be generous; the silence bound catches a daemon that stopped
