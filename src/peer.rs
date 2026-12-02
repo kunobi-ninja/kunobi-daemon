@@ -495,6 +495,12 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_list_shows_how_many_tiers_it_has() {
+        assert_eq!(format!("{:?}", tiered()), "First { tiers: 2 }");
+        assert_eq!(format!("{:?}", First::<View>::new()), "First { tiers: 0 }");
+    }
+
+    #[test]
     fn an_empty_list_rejects_every_connection() {
         assert_eq!(
             First::<View>::new().grant(&creds(42, true)),

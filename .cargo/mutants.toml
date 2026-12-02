@@ -67,7 +67,13 @@ exclude_re = [
     '^src/launch\.rs:.*replace DaemonChild::in_callers_job -> bool with false',
     # O_NOFOLLOW and O_NONBLOCK share no bits, so `^` gives the same flags as
     # `|`. The `&` mutant stays in scope.
-    '^src/publication\.rs:.*replace \| with \^ in read_regular',
+    '^src/publication\.rs:.*replace \| with \^ in open_regular',
+    # MSG_DONTWAIT and MSG_NOSIGNAL share no bits either. The `&` mutant stays.
+    '^src/local/unix\.rs:.*replace \| with \^ in write_until',
+    # Where close_range works, as on every kernel CI runs, this mutant runs the
+    # fallback loop after close_range has already marked every descriptor, so
+    # the result is the same. Only a kernel older than 5.11 tells them apart.
+    '^src/local/unix\.rs:.*replace == with != in mark_inherited_descriptors_cloexec',
     # The default body is `Vec::new()`, which is what `vec![]` builds. The
     # `vec![Default::default()]` mutant stays in scope.
     '^src/replacement\.rs:.*replace (Async)?Driver::warmup_paths -> Vec<std::path::PathBuf> with vec!\[\]$',
