@@ -177,6 +177,190 @@ async fn a_reply_naming_another_process_is_rejected() {
     );
 }
 
+/// An offer with these capabilities, for the same service as [`offer`].
+fn offering(supported: u64, required: u64) -> Hello {
+    let mut offer = offer();
+    offer.supported = supported;
+    offer.required = required;
+    offer
+}
+
+/// Accept one connection, negotiate with `offer`, and report whether a request
+/// followed before the client closed.
+fn spawn_silent_peer(
+    listener: tokio::net::UnixListener,
+    offer: Hello,
+) -> tokio::task::JoinHandle<bool> {
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut session = wire::AsyncSession::accept(stream, &offer).await.unwrap();
+        session.receive().await.is_ok()
+    })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_reply_that_reports_open_admission_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, listener) = bind(dir.path());
+    // Acknowledges the drain from the right process, but still admits work.
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut session = wire::AsyncSession::accept(stream, &offer()).await.unwrap();
+        let request = session.receive().await.unwrap();
+        let open = Health {
+            process_id: own_pid().get(),
+            ..Default::default()
+        };
+        session
+            .send(&open.response(&request).unwrap())
+            .await
+            .unwrap();
+    });
+    let error = call(move || client::drain(&path, &offer(), Some(own_pid()), soon()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, RequestError::Protocol(error) if error.kind() == std::io::ErrorKind::InvalidData),
+        "{error:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_health_is_requested_only_when_negotiated() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, listener) = bind(dir.path());
+    // A peer that keeps its own reply format: HEALTH without HEALTH_DETAILS.
+    let peer = spawn_silent_peer(
+        listener,
+        offering(capability::HEALTH | capability::DRAIN, capability::HEALTH),
+    );
+    let optional = offering(
+        capability::HEALTH | capability::HEALTH_DETAILS | capability::DRAIN,
+        capability::HEALTH,
+    );
+    let error = call(move || client::health(&path, &optional, None, soon()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RequestError::NotNegotiated { capability } if capability == capability::HEALTH_DETAILS
+        ),
+        "{error:?}"
+    );
+    assert!(!error.is_transient());
+    assert!(!peer.await.unwrap(), "the request was sent anyway");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn drain_is_not_sent_to_a_peer_that_did_not_negotiate_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, listener) = bind(dir.path());
+    let peer = spawn_silent_peer(
+        listener,
+        offering(
+            capability::HEALTH | capability::HEALTH_DETAILS,
+            capability::HEALTH,
+        ),
+    );
+    let error = call(move || client::drain(&path, &offer(), None, soon()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            RequestError::NotNegotiated { capability } if capability == capability::DRAIN
+        ),
+        "{error:?}"
+    );
+    assert!(!peer.await.unwrap(), "the request was sent anyway");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offer_may_leave_typed_health_optional_when_the_peer_agrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, listener) = bind(dir.path());
+    spawn_service(listener);
+    let optional = offering(
+        capability::HEALTH | capability::HEALTH_DETAILS | capability::DRAIN,
+        capability::HEALTH,
+    );
+    let endpoint = path.clone();
+    let offer = optional.clone();
+    let health = call(move || client::health(&endpoint, &offer, None, soon()))
+        .await
+        .unwrap();
+    assert!(health.ready);
+    let health = call(move || client::drain(&path, &optional, None, soon()))
+        .await
+        .unwrap();
+    assert!(health.draining);
+}
+
+/// Ask for health with a short deadline from a peer that holds the connection
+/// open after `script`, until the client has given up.
+async fn health_from_a_stalled_peer<F, T>(
+    script: impl FnOnce(tokio::net::UnixStream) -> F + Send + 'static,
+) -> RequestError
+where
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let (path, listener) = bind(dir.path());
+    let (done, finished) = tokio::sync::oneshot::channel::<()>();
+    let peer = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let held = script(stream).await;
+        let _ = finished.await;
+        drop(held);
+    });
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let error = call(move || client::health(&path, &offer(), None, deadline))
+        .await
+        .unwrap_err();
+    assert!(Instant::now() >= deadline, "gave up early: {error:?}");
+    let _ = done.send(());
+    peer.await.unwrap();
+    error
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_never_negotiates_is_late() {
+    let error = health_from_a_stalled_peer(|stream| async move { stream }).await;
+    assert!(matches!(error, RequestError::Late), "{error:?}");
+    assert!(!error.is_transient());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_never_replies_is_late() {
+    let error = health_from_a_stalled_peer(|stream| async move {
+        let mut session = wire::AsyncSession::accept(stream, &offer()).await.unwrap();
+        session.receive().await.unwrap();
+        session
+    })
+    .await;
+    assert!(matches!(error, RequestError::Late), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_closes_without_a_reply_is_a_protocol_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, listener) = bind(dir.path());
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut session = wire::AsyncSession::accept(stream, &offer()).await.unwrap();
+        session.receive().await.unwrap();
+    });
+    let error = call(move || client::health(&path, &offer(), None, soon()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, RequestError::Protocol(error) if error.kind() == std::io::ErrorKind::UnexpectedEof),
+        "{error:?}"
+    );
+}
+
 /// Serve the control service, offering WATCH as well, until the lifecycle
 /// drains, and give running handlers a long drain budget.
 fn spawn_draining_service(

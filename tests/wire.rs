@@ -407,6 +407,33 @@ fn first_binary_version_keeps_its_golden_health_frame() {
 }
 
 #[test]
+fn a_drain_acknowledgement_must_report_closed_admission() {
+    let observed = |draining| wire::Health {
+        process_id: 7,
+        draining,
+        ..Default::default()
+    };
+    let drain = Control {
+        operation: o::DRAIN,
+        ..health()
+    };
+    for (request, draining, accepted) in [
+        (&drain, true, true),
+        (&drain, false, false),
+        (&health(), false, true),
+        (&health(), true, true),
+    ] {
+        let reply = observed(draining).response(request).unwrap();
+        assert_eq!(
+            wire::Health::from_response(&reply, request).is_ok(),
+            accepted,
+            "operation {} draining {draining}",
+            request.operation
+        );
+    }
+}
+
+#[test]
 fn protoc_golden_bodies_preserve_all_fields_and_explicit_zero() {
     let hello = Hello {
         supported: (1 << 63) | c::HEALTH | c::HANDOFF,
@@ -1166,7 +1193,9 @@ mod properties {
         ) {
             let request = Control { operation, request_id, ..Default::default() };
             let reply = observed.response(&request).unwrap();
-            let coherent = observed.process_id != 0 && !(observed.ready && observed.draining);
+            let coherent = observed.process_id != 0
+                && !(observed.ready && observed.draining)
+                && (operation == o::HEALTH || observed.draining);
             match Health::from_response(&reply, &request) {
                 Ok(decoded) => prop_assert!(coherent && decoded == observed),
                 Err(_) => prop_assert!(!coherent),
