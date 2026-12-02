@@ -4,9 +4,24 @@
 //! a child this process owns whose exit cannot be observed as an event, which
 //! is asked through `try_wait` instead, and a wait for a `ProcessLock`, whose
 //! release the OS does not signal.
+//!
+//! Every such wait ends at a deadline, and [`deadline`] computes one from a
+//! caller's budget without overflowing.
 
 use std::io;
 use std::time::{Duration, Instant};
+
+/// The longest wait a deadline expresses. Adding a budget such as
+/// [`Duration::MAX`] to an instant panics, so a longer one is cut to this,
+/// which no wait reaches. Tokio clamps its own delays to the same 30 years;
+/// a century already overflows some platforms' clocks.
+// 30 years of 365 days, in seconds.
+pub(crate) const FOREVER: Duration = Duration::from_secs(946_080_000);
+
+/// `after` from `start`, on either clock, without overflowing.
+pub(crate) fn deadline<I: std::ops::Add<Duration, Output = I>>(start: I, after: Duration) -> I {
+    start + after.min(FOREVER)
+}
 
 /// The first pause, doubled after each check up to [`LONGEST`].
 pub(crate) const FIRST: Duration = Duration::from_millis(1);
@@ -63,6 +78,17 @@ pub(crate) fn next_pause(pause: &mut Duration, deadline: Option<Instant>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_deadline_is_cut_to_thirty_years_instead_of_overflowing() {
+        let start = Instant::now();
+        let thirty_years = Duration::from_secs(946_080_000);
+        assert_eq!(deadline(start, Duration::MAX), start + thirty_years);
+        assert_eq!(deadline(start, thirty_years), start + thirty_years);
+        let second = Duration::from_secs(1);
+        assert_eq!(deadline(start, second), start + second);
+        assert_eq!(deadline(start, Duration::ZERO), start);
+    }
 
     #[test]
     fn pauses_grow_up_to_their_limit_and_stop_at_the_deadline() {

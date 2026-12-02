@@ -12,7 +12,7 @@
 //! a new path after replace, not eviction of a few hundred kilobytes.
 
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -36,16 +36,33 @@ pub const RUNAWAY_LIMIT: Duration = Duration::from_secs(60);
 
 /// Read `path` into the OS file cache without executing it.
 ///
-/// The file length is taken from metadata so special files with no end (such as
-/// `/dev/zero`) cannot hang the caller. Missing, unreadable or directory paths
-/// return an error. Replacement treats those errors as non-fatal.
+/// Only a regular file is read, up to the length its metadata gave when it
+/// was opened. A symlink is followed, as an exec would. A directory is
+/// `IsADirectory`; any other file that is not regular, such as a FIFO or a
+/// device, is `InvalidInput`. On Unix the open does not wait for a writer, so
+/// a FIFO is refused at once. Missing or unreadable paths return their error.
+/// Replacement treats all of these errors as non-fatal.
 pub fn warm_executable(path: &Path) -> io::Result<()> {
-    let mut file = File::open(path)?;
+    let mut open = OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NONBLOCK);
+    }
+    // Checked through the open handle, so the file read is the one checked.
+    let mut file = open.open(path)?;
     let metadata = file.metadata()?;
     if metadata.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::IsADirectory,
             "warmup path is a directory",
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "warmup path is not a regular file",
         ));
     }
     let mut remaining = metadata.len();
@@ -319,7 +336,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let shim = dir.path().join("shim.sh");
-        let mut writer = File::create(&shim).unwrap();
+        let mut writer = std::fs::File::create(&shim).unwrap();
         writer.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
         std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
 

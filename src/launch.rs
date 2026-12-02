@@ -647,8 +647,8 @@ pub fn wait_until_live(deadline: Instant, mut is_live: impl FnMut() -> bool) -> 
 /// start uses [`DaemonCommand`] and [`DaemonChild::wait_until_live`].
 ///
 /// On Unix the child is reaped once it exits, as a dropped [`DaemonChild`]
-/// is, so a long-lived caller is not left with zombies. A budget too long to add to
-/// the current time waits until the latest time the platform can represent.
+/// is, so a long-lived caller is not left with zombies. A budget longer than
+/// 30 years, such as [`Duration::MAX`], waits 30 years.
 pub fn spawn_and_wait(
     command: &mut Command,
     budget: Duration,
@@ -658,31 +658,13 @@ pub fn spawn_and_wait(
         Ok(child) => (Some(child), None),
         Err(error) => (None, Some(error)),
     };
-    let live = wait_until_live(deadline_after(budget), is_live);
+    let live = wait_until_live(crate::backoff::deadline(Instant::now(), budget), is_live);
     // Reaped after the wait, so a child that has exited by then, such as one
     // that lost the bind election, needs no thread. Windows has no zombies.
     #[cfg(unix)]
     let child = child.map(crate::candidate::Reaped::new);
     drop(child);
     SpawnWait { live, spawn_error }
-}
-
-/// `budget` from now, or the latest instant this platform can represent if
-/// that is beyond it.
-fn deadline_after(budget: Duration) -> Instant {
-    let now = Instant::now();
-    if let Some(deadline) = now.checked_add(budget) {
-        return deadline;
-    }
-    let mut deadline = now;
-    let mut step = budget / 2;
-    while !step.is_zero() {
-        match deadline.checked_add(step) {
-            Some(later) => deadline = later,
-            None => step /= 2,
-        }
-    }
-    deadline
 }
 
 #[cfg(test)]
@@ -1307,12 +1289,6 @@ mod tests {
 
     #[test]
     fn a_budget_too_long_to_represent_waits_without_panicking() {
-        let far = deadline_after(Duration::MAX);
-        assert!(far > Instant::now() + Duration::from_secs(1_000_000));
-        let soon = deadline_after(Duration::from_secs(5));
-        let left = soon.saturating_duration_since(Instant::now());
-        assert!(left > Duration::from_secs(4) && left <= Duration::from_secs(5));
-
         let mut command = Command::new("/this/does/not/exist-kunobi-daemon-launch");
         let outcome = spawn_and_wait(&mut command, Duration::MAX, || true);
         assert!(outcome.live);

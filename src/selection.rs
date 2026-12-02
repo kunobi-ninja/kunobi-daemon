@@ -32,6 +32,7 @@
 //! daemon's readiness channel.
 use std::time::{Duration, Instant};
 
+use crate::backoff::deadline;
 use crate::readiness::POLL_INTERVAL;
 
 /// What an observer may report about a candidate it does not drive.
@@ -189,18 +190,6 @@ pub async fn await_selection_async<E: AsyncEvidence>(
             Decision::Wait => evidence.wait(deadline(start, watch.until())).await,
         }
     }
-}
-
-/// The longest wait a round's deadline expresses. Adding a budget such as
-/// [`Duration::MAX`] to an instant panics, so a longer one is cut to this,
-/// which no wait reaches. Tokio clamps its own delays to the same 30 years;
-/// a century already overflows some platforms' clocks.
-// 30 years of 365 days, in seconds.
-const FOREVER: Duration = Duration::from_secs(946_080_000);
-
-/// `after` from `start`, on either clock, without overflowing.
-fn deadline<I: std::ops::Add<Duration, Output = I>>(start: I, after: Duration) -> I {
-    start + after.min(FOREVER)
 }
 
 /// The decision after one round, separated from I/O so it can be model-checked.

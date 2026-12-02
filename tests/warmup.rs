@@ -30,6 +30,26 @@ fn a_directory_is_not_an_executable() {
     assert_eq!(error.kind(), io::ErrorKind::IsADirectory);
 }
 
+/// A FIFO with no writer is refused at once. Warmup runs between commit and
+/// retirement, so waiting for a writer would stall the replacement.
+#[cfg(unix)]
+#[test]
+fn a_fifo_is_refused_without_waiting_for_a_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("shim");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    let (report, warmed) = std::sync::mpsc::channel();
+    // On a thread, so an open that waits fails the test instead of hanging it.
+    std::thread::spawn(move || {
+        let _ = report.send(warm_executable(&fifo).map_err(|error| error.kind()));
+    });
+    let result = warmed
+        .recv_timeout(Duration::from_secs(10))
+        .expect("warming a FIFO waited for a writer");
+    assert_eq!(result, Err(io::ErrorKind::InvalidInput));
+}
+
 #[test]
 fn spawn_requires_a_successful_exit() {
     #[cfg(unix)]

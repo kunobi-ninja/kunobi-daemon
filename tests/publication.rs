@@ -462,3 +462,65 @@ fn a_slot_refuses_a_fifo_without_waiting_for_a_writer() {
     assert!(slot.remove_if(|_| true).is_err());
     assert!(path.exists());
 }
+
+/// `repair` and `remove_if_matches` compare under the slot lock. A FIFO at
+/// the record path does not match, and the open does not wait for a writer,
+/// so neither holds the lock. `remove_if_matches` leaves the FIFO; `repair`
+/// replaces it with the record.
+#[cfg(unix)]
+#[test]
+fn a_fifo_record_does_not_match_and_is_not_waited_for() {
+    use std::os::unix::fs::FileTypeExt;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("selected");
+    let made = std::process::Command::new("mkfifo").arg(&path).status();
+    assert!(made.unwrap().success());
+    let slot = kunobi_daemon::RecordSlot::new(&path);
+    let (report, compared) = std::sync::mpsc::channel();
+    let fifo = path.clone();
+    // On a thread, so a comparison that waits for a writer fails the test
+    // instead of hanging it.
+    std::thread::spawn(move || {
+        let removed = slot.remove_if_matches(b"mine").unwrap();
+        let still_fifo = std::fs::symlink_metadata(&fifo)
+            .unwrap()
+            .file_type()
+            .is_fifo();
+        let repaired = slot.repair(b"mine").unwrap();
+        let _ = report.send((removed, still_fifo, repaired));
+    });
+    let (removed, still_fifo, repaired) = compared
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("comparing with a FIFO waited for a writer");
+    assert!(!removed);
+    assert!(still_fifo, "remove_if_matches removed the FIFO");
+    assert!(repaired);
+    assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+}
+
+/// A symlink at the record path does not match, even when its target holds
+/// the same contents. `repair` replaces the link and leaves the target alone;
+/// `remove_if_matches` removes neither.
+#[cfg(unix)]
+#[test]
+fn a_symlinked_record_does_not_match() {
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("target");
+    std::fs::write(&target, b"mine").unwrap();
+    let path = root.path().join("selected");
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let slot = kunobi_daemon::RecordSlot::new(&path);
+
+    assert!(!slot.remove_if_matches(b"mine").unwrap());
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+    assert!(slot.repair(b"mine").unwrap());
+    assert!(std::fs::symlink_metadata(&path).unwrap().is_file());
+    assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+    assert_eq!(std::fs::read(&target).unwrap(), b"mine");
+
+    // A regular record with the same contents matches, and is removed.
+    assert!(!slot.repair(b"mine").unwrap());
+    assert!(slot.remove_if_matches(b"mine").unwrap());
+    assert!(!path.exists());
+    assert!(target.exists());
+}

@@ -110,6 +110,9 @@ impl<E: std::error::Error + 'static> std::error::Error for Failure<E> {
 }
 
 /// Short setup budget and independent application-owned drain policy.
+///
+/// A budget longer than 30 years, such as [`Duration::MAX`], is cut to 30
+/// years, so the deadline it gives is still a valid instant.
 #[derive(Clone, Copy, Debug)]
 pub struct Budgets {
     /// Absolute budget shared by setup operations, restarted after exclusive drain.
@@ -210,7 +213,7 @@ pub fn run<D: Driver>(
     driver: &mut D,
 ) -> Result<Outcome, Failure<D::Error>> {
     let mut machine = Machine::new(mode);
-    let mut deadline = Some(Instant::now() + budgets.setup);
+    let mut deadline = Some(crate::backoff::deadline(Instant::now(), budgets.setup));
     loop {
         if deadline.is_some_and(|limit| Instant::now() >= limit) {
             return Err(machine.failure(Reason::Deadline));
@@ -235,9 +238,11 @@ pub fn run<D: Driver>(
         }
         if machine.step != step {
             if machine.step == Step::Drain || machine.step == Step::Retire {
-                deadline = budgets.drain.map(|budget| Instant::now() + budget);
+                deadline = budgets
+                    .drain
+                    .map(|budget| crate::backoff::deadline(Instant::now(), budget));
             } else if step == Step::Drain {
-                deadline = Some(Instant::now() + budgets.setup);
+                deadline = Some(crate::backoff::deadline(Instant::now(), budgets.setup));
             }
         } else {
             let wait = deadline.map_or(crate::readiness::POLL_INTERVAL, |limit| {
@@ -261,7 +266,10 @@ pub async fn run_async<D: AsyncDriver>(
     driver: &mut D,
 ) -> Result<Outcome, Failure<D::Error>> {
     let mut machine = Machine::new(mode);
-    let mut deadline = Some(tokio::time::Instant::now() + budgets.setup);
+    let mut deadline = Some(crate::backoff::deadline(
+        tokio::time::Instant::now(),
+        budgets.setup,
+    ));
     loop {
         if deadline.is_some_and(|limit| tokio::time::Instant::now() >= limit) {
             return Err(machine.failure(Reason::Deadline));
@@ -296,9 +304,12 @@ pub async fn run_async<D: AsyncDriver>(
             if machine.step == Step::Drain || machine.step == Step::Retire {
                 deadline = budgets
                     .drain
-                    .map(|budget| tokio::time::Instant::now() + budget);
+                    .map(|budget| crate::backoff::deadline(tokio::time::Instant::now(), budget));
             } else if step == Step::Drain {
-                deadline = Some(tokio::time::Instant::now() + budgets.setup);
+                deadline = Some(crate::backoff::deadline(
+                    tokio::time::Instant::now(),
+                    budgets.setup,
+                ));
             }
         } else {
             let wake = tokio::time::Instant::now() + crate::readiness::POLL_INTERVAL;
