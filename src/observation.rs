@@ -15,6 +15,7 @@ use std::{
 
 /// Direction of a transport operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Direction {
     /// Read from the peer.
     Read,

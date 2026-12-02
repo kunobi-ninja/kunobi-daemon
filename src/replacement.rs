@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 /// Whether the application permits old and new processes to coexist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
+#[non_exhaustive]
 pub enum Mode {
     /// Verify and select the candidate before retiring the incumbent.
     Overlap,
@@ -16,7 +17,13 @@ pub enum Mode {
 }
 
 /// One operation supplied by an application adapter.
+///
+/// An adapter receives only the steps of the [`Mode`] it passes to [`run`]:
+/// [`Step::Drain`] only under [`Mode::Exclusive`], and [`Step::Retire`] only
+/// under [`Mode::Overlap`]. Its match still needs a wildcard arm, so that a
+/// step added for a new mode does not break it; return an error there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Step {
     /// Re-read selection under the transaction lock. Unchanged skips replacement.
     Recheck,
@@ -45,6 +52,7 @@ pub enum Step {
 /// Result of one adapter operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
+#[non_exhaustive]
 pub enum Progress {
     /// The operation completed.
     Done,
@@ -114,11 +122,18 @@ impl<E: std::error::Error + 'static> std::error::Error for Failure<E> {
 /// A budget longer than 30 years, such as [`Duration::MAX`], is cut to 30
 /// years, so the deadline it gives is still a valid instant.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Budgets {
     /// Absolute budget shared by setup operations, restarted after exclusive drain.
     pub setup: Duration,
     /// None allows drain to take arbitrarily long. Expiry never kills work.
     pub drain: Option<Duration>,
+}
+impl Budgets {
+    /// A `setup` budget and an optional `drain` budget, as the fields describe.
+    pub const fn new(setup: Duration, drain: Option<Duration>) -> Self {
+        Self { setup, drain }
+    }
 }
 
 /// Blocking application operations; no runtime is introduced into the client.

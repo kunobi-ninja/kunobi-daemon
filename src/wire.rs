@@ -195,7 +195,10 @@ impl Terms {
 }
 
 /// Agreed limits for one connection. Both peers independently calculate this.
+///
+/// Only [`negotiate`] and a session's `agreement` produce one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Agreement {
     /// Selected binary version.
     pub version: u32,

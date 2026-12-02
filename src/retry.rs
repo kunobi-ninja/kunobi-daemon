@@ -3,6 +3,7 @@
 /// Consumer policy for candidate retries across controller restarts.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
+#[non_exhaustive]
 pub struct Policy {
     /// Maximum attempts for one unchanged candidate selection.
     pub limit: u64,
@@ -11,9 +12,24 @@ pub struct Policy {
     /// Maximum delay in seconds.
     pub maximum_delay: u64,
 }
+impl Policy {
+    /// At most `limit` attempts, the first retry `delay` seconds after the
+    /// first attempt, and no retry more than `maximum_delay` seconds out.
+    pub const fn new(limit: u64, delay: u64, maximum_delay: u64) -> Self {
+        Self {
+            limit,
+            delay,
+            maximum_delay,
+        }
+    }
+}
 /// State stored alongside the consumer's candidate fingerprint.
+///
+/// A new campaign starts from [`State::default`]. Persist both fields and
+/// restore them with [`State::new`].
 #[derive(Clone, Copy, Debug, Default)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
+#[non_exhaustive]
 pub struct State {
     /// Reserved attempts, including candidates that die immediately after commit.
     pub attempts: u64,
@@ -21,6 +37,14 @@ pub struct State {
     pub next_attempt: u64,
 }
 impl State {
+    /// A persisted state: `attempts` reserved so far and the `next_attempt`
+    /// time.
+    pub const fn new(attempts: u64, next_attempt: u64) -> Self {
+        Self {
+            attempts,
+            next_attempt,
+        }
+    }
     /// Whether this campaign may attempt a candidate now.
     pub fn allowed(&self, policy: Policy, now: u64) -> bool {
         self.attempts < policy.limit && now >= self.next_attempt

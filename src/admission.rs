@@ -7,6 +7,7 @@ use std::sync::{
 /// Connection class. Classify authenticated peers before admitting application work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(kani, derive(kani::Arbitrary))]
+#[non_exhaustive]
 pub enum Pool {
     /// Connections whose handshake has not finished.
     Handshake,
@@ -17,7 +18,11 @@ pub enum Pool {
 }
 
 /// Independent limits. A zero limit disables its pool.
+///
+/// Build one with [`Limits::new`], or start from [`Limits::default`] and set
+/// fields.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Limits {
     /// Maximum pending handshakes.
     pub handshakes: usize,
@@ -25,6 +30,16 @@ pub struct Limits {
     pub application: usize,
     /// Maximum control sessions, even when application capacity is exhausted.
     pub control: usize,
+}
+impl Limits {
+    /// Limits for the handshake, application and control pools.
+    pub const fn new(handshakes: usize, application: usize, control: usize) -> Self {
+        Self {
+            handshakes,
+            application,
+            control,
+        }
+    }
 }
 impl Default for Limits {
     fn default() -> Self {

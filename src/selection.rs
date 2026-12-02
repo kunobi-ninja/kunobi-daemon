@@ -52,6 +52,7 @@ pub enum Selection<P> {
 
 /// A startup bound and a separate proof bound beginning at the observed commit.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct Budget {
     /// Longest wait for the selection to name the candidate at all. This covers
     /// the candidate's startup, which is the slow part.
@@ -64,6 +65,12 @@ pub struct Budget {
     /// on the first probe after the commit. Zero reports `Committed` as soon as
     /// the commit is read.
     pub proof: Duration,
+}
+impl Budget {
+    /// A `commit` bound and a `proof` bound, as the fields describe.
+    pub const fn new(commit: Duration, proof: Duration) -> Self {
+        Self { commit, proof }
+    }
 }
 
 /// Evidence about a candidate, gathered without an async runtime.
