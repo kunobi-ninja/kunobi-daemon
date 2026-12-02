@@ -917,6 +917,31 @@ mod tests {
     }
 
     #[test]
+    fn a_live_socket_of_another_type_is_an_error_and_is_kept() {
+        // A stream connection to a datagram socket fails with EPROTOTYPE,
+        // not ECONNREFUSED: something else owns the path, and it is not a
+        // daemon that could be reached or replaced.
+        let dir = temp_dir("datagram");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("b.sock");
+        let datagram =
+            crate::spawn_lock::without_spawns(|| std::os::unix::net::UnixDatagram::bind(&sock))
+                .unwrap();
+        let before = std::fs::metadata(&sock).unwrap().ino();
+
+        match acquire(&sock) {
+            Err(BindError::Bind(error)) => {
+                assert_eq!(error.raw_os_error(), Some(libc::EPROTOTYPE), "{error}");
+            }
+            other => panic!("expected a bind error, got {other:?}"),
+        }
+        assert_eq!(std::fs::metadata(&sock).unwrap().ino(), before);
+
+        drop(datagram);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_bound_socket_is_told_from_a_dead_one() {
         let dir = temp_dir("probe");
         std::fs::create_dir_all(&dir).unwrap();

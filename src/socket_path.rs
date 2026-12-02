@@ -170,15 +170,16 @@ impl SocketDir {
     }
 }
 
-#[cfg(unix)]
 fn path_bytes(path: &Path) -> usize {
-    use std::os::unix::ffi::OsStrExt;
-    path.as_os_str().as_bytes().len()
-}
-
-#[cfg(not(unix))]
-fn path_bytes(path: &Path) -> usize {
-    path.as_os_str().len()
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().len()
+    }
+    #[cfg(not(unix))]
+    {
+        path.as_os_str().len()
+    }
 }
 
 #[cfg(test)]

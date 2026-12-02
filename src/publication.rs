@@ -476,3 +476,49 @@ impl RecordSlot {
         Ok(current == contents)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_temporary_name_already_taken_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("record");
+        // The next names this process will try. Other tests publishing at the
+        // same time may use some of them up first, so take plenty.
+        let next = NEXT.load(Ordering::Relaxed);
+        let taken: Vec<PathBuf> = (next..next + 64)
+            .map(|n| {
+                dir.path()
+                    .join(format!(".record.{}.{n}.tmp", std::process::id()))
+            })
+            .collect();
+        for name in &taken {
+            std::fs::write(name, b"someone else's").unwrap();
+        }
+
+        publish_record(&path, b"new").unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        for name in &taken {
+            assert_eq!(std::fs::read(name).unwrap(), b"someone else's");
+        }
+    }
+
+    #[test]
+    fn a_temporary_that_cannot_be_created_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing").join("record");
+        // On another thread, so a retry that never ends fails the test
+        // instead of hanging it.
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(publish_record(&path, b"new").map_err(|error| error.kind()));
+        });
+        let published = finished
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("publishing did not return");
+        assert_eq!(published, Err(io::ErrorKind::NotFound));
+    }
+}

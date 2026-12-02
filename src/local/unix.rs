@@ -140,20 +140,16 @@ fn reap_exited_children() {
     // A peer can exit while SIGCHLD is temporarily default. Reap those
     // zombies after restoring the reaping action; later exits are
     // kernel-reaped.
-    loop {
-        // SAFETY: -1 selects any child of this process. POSIX allows a null
-        // `stat_loc`, which discards the exit status rather than writing
-        // through the pointer. WNOHANG makes the call return immediately
-        // instead of blocking here.
-        let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
-        if pid > 0 {
-            continue;
-        }
-        if pid == -1 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        break;
-    }
+    //
+    // With WNOHANG the call never waits, so no signal can interrupt it: it
+    // returns a reaped PID, 0 while every remaining child is running, or -1
+    // with ECHILD once there are none.
+    //
+    // SAFETY: -1 selects any child of this process. POSIX allows a null
+    // `stat_loc`, which discards the exit status rather than writing through
+    // the pointer. WNOHANG makes the call return immediately instead of
+    // blocking here.
+    while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
 }
 
 use std::os::fd::{AsRawFd, RawFd};
@@ -702,7 +698,7 @@ pub(crate) unsafe fn take_ready_descriptor(value: &str) -> io::Result<std::io::P
 /// system call per number, and descriptors that high are not something a
 /// caller hands to a daemon by accident.
 fn descriptor_limit() -> libc::c_int {
-    const CAP: libc::rlim_t = 1 << 16;
+    const CAP: libc::rlim_t = 65_536;
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -710,7 +706,8 @@ fn descriptor_limit() -> libc::c_int {
     // SAFETY: `limit` is a valid output slot for getrlimit.
     let known = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0;
     let current = if known { limit.rlim_cur } else { 1024 };
-    libc::c_int::try_from(current.min(CAP)).unwrap_or(1 << 16)
+    // The cap fits a c_int, so the fallback is never taken.
+    libc::c_int::try_from(current.min(CAP)).unwrap_or(65_536)
 }
 
 /// A pipe with neither end close-on-exec, as a build tool's jobserver or
@@ -956,7 +953,8 @@ impl Write for UnixWriter {
         }
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        // A socket keeps no user-space buffer, so there is nothing to flush.
+        Ok(())
     }
 }
 
@@ -983,7 +981,8 @@ impl Write for UnixDuplex {
         }
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.stream.flush()
+        // A socket keeps no user-space buffer, so there is nothing to flush.
+        Ok(())
     }
 }
 
@@ -1554,6 +1553,180 @@ mod tests {
         assert!(!reaps_children(&action));
     }
 
+    /// Run `reap_exited_children` on another thread, and fail if it has not
+    /// returned in 20 s rather than hang the test.
+    fn reap_within_bound() {
+        let (done, returned) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            reap_exited_children();
+            let _ = done.send(());
+        });
+        returned
+            .recv_timeout(Duration::from_secs(20))
+            .expect("reaping did not return");
+    }
+
+    #[test]
+    fn reaping_takes_every_exited_child_and_leaves_running_ones() {
+        in_own_process("reaping_takes_every_exited_child_and_leaves_running_ones_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: reaps any child of the process"]
+    #[expect(
+        clippy::zombie_processes,
+        reason = "The reaping under test waits for the exited children."
+    )]
+    fn reaping_takes_every_exited_child_and_leaves_running_ones_fixture() {
+        let first = std::process::Command::new("true").spawn().unwrap();
+        let second = std::process::Command::new("true").spawn().unwrap();
+        wait_for_exit_unreaped(&first).unwrap();
+        wait_for_exit_unreaped(&second).unwrap();
+        let mut running = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+
+        reap_within_bound();
+
+        assert!(!reap_zombie(first.id()), "the first zombie was left");
+        assert!(!reap_zombie(second.id()), "the second zombie was left");
+        running.kill().unwrap();
+        assert!(running.wait().is_ok(), "a running child was reaped");
+        // With no children left at all, it still returns.
+        reap_within_bound();
+    }
+
+    #[test]
+    fn the_descriptor_limit_follows_the_soft_limit() {
+        in_own_process("the_descriptor_limit_follows_the_soft_limit_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: changes the process-wide descriptor limit"]
+    fn the_descriptor_limit_follows_the_soft_limit_fixture() {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a valid output slot for getrlimit.
+        let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+        assert_eq!(read, 0);
+        // Below every default soft limit, and below any hard limit.
+        limit.rlim_cur = 200;
+        // SAFETY: setrlimit only reads `limit`.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        assert_eq!(descriptor_limit(), 200);
+    }
+
+    #[test]
+    fn a_setup_write_to_a_closed_peer_fails_without_sigpipe() {
+        in_own_process("a_setup_write_to_a_closed_peer_fails_without_sigpipe_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: restores the default SIGPIPE action"]
+    fn a_setup_write_to_a_closed_peer_fails_without_sigpipe_fixture() {
+        // Rust programs ignore SIGPIPE; a host written another way may not,
+        // and the signal's default action ends the process.
+        // SAFETY: SIG_DFL runs no code of this process.
+        let previous = unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+        assert_ne!(previous, libc::SIG_ERR);
+        let (stream, peer) = UnixStream::pair().unwrap();
+        drop(peer);
+        let mut duplex = UnixDuplex {
+            stream,
+            read_deadline: Cell::new(None),
+        };
+        duplex
+            .set_read_deadline(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(
+            duplex.write(b"x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    /// Set `errno` as a failed call does.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    fn set_errno(value: libc::c_int) {
+        // SAFETY: the location is this thread's errno, valid for the thread's
+        // life.
+        unsafe {
+            #[cfg(target_os = "linux")]
+            let location = libc::__errno_location();
+            #[cfg(target_vendor = "apple")]
+            let location = libc::__error();
+            *location = value;
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn an_interrupted_send_or_receive_is_tried_again() {
+        let mut calls = 0;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let result = bounded_io(-1, libc::POLLIN, deadline, || {
+            calls += 1;
+            if calls == 1 {
+                set_errno(libc::EINTR);
+                -1
+            } else {
+                3
+            }
+        });
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn a_signal_while_waiting_for_the_peer_does_not_end_the_wait() {
+        in_own_process("a_signal_while_waiting_for_the_peer_does_not_end_the_wait_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: installs a SIGUSR1 handler"]
+    fn a_signal_while_waiting_for_the_peer_does_not_end_the_wait_fixture() {
+        extern "C" fn on_signal(_: libc::c_int) {}
+        // Without SA_RESTART, so a signal interrupts the wait with EINTR.
+        let mut action = disposition(libc::SIG_DFL);
+        action.sa_sigaction = on_signal as *const () as libc::sighandler_t;
+        // SAFETY: `on_signal` does nothing, so it is safe to run as a handler.
+        let set = unsafe { libc::sigaction(libc::SIGUSR1, &action, std::ptr::null_mut()) };
+        assert_eq!(set, 0);
+
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        // SAFETY: pthread_self only names the calling thread.
+        let reader = unsafe { libc::pthread_self() } as usize;
+        let signaller = std::thread::spawn(move || {
+            // The reader spends nearly all of this in poll, so these signals
+            // land there.
+            for _ in 0..100 {
+                // SAFETY: the reader thread joins this one before it ends, so
+                // the thread it names is alive.
+                let sent = unsafe { libc::pthread_kill(reader as libc::pthread_t, libc::SIGUSR1) };
+                assert_eq!(sent, 0);
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "Spaces the signals out so the reader is back in poll for the next."
+                )]
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            peer.write_all(b"late").unwrap();
+            peer
+        });
+        let mut bytes = [0u8; 4];
+        let read = read_until(
+            &stream,
+            &mut bytes,
+            Instant::now() + Duration::from_secs(30),
+        );
+        let _peer = signaller.join().unwrap();
+        assert_eq!(read.unwrap(), 4);
+        assert_eq!(&bytes, b"late");
+    }
+
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
@@ -1740,6 +1913,11 @@ mod tests {
         let mut got = [0u8; 4];
         server.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"ping");
+        // The writer is still open, so only the half-close ends the stream.
+        server
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(server.read(&mut [0u8; 1]).unwrap(), 0, "no end of stream");
 
         // The half-close must not have torn down the reply direction.
         server.write_all(b"pong").unwrap();
