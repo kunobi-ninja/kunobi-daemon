@@ -1,17 +1,27 @@
 //! Named-pipe names scoped to one service installation and one OS user.
 //!
-//! Named pipes share one namespace across the machine. A name built only from
-//! the service would let another user's process create the pipe first and wait
-//! for this user's clients. [`for_current_user`] builds the name from this
-//! process's user SID, read from its token, and the service's UUID, profile,
-//! instance and endpoint [`SocketName`]:
+//! Named pipes share one namespace across the machine. [`for_current_user`]
+//! gives each user its own name for a service, built from this process's user
+//! SID, read from its token, and the service's UUID, profile, instance and
+//! endpoint [`SocketName`]:
 //!
 //! ```text
 //! S-1-5-21-…-1001_service-<uuid>_profile-stable_instance-default_daemon.sock
 //! ```
 //!
-//! The name only keeps users apart; bind it with [`super::socket::acquire`],
-//! which also restricts the pipe to its owner, SYSTEM and Administrators.
+//! The SID keeps two users' services from sharing a name. It does not reserve
+//! the name: any local user can create a pipe of any name, this one included.
+//! Clients are protected by checking the server: a client end's credentials
+//! compare the pipe's owner with this user (see [`super::peer`]), so a pipe a
+//! user without administrator rights created first is reported as another
+//! user's, and [`super::socket::acquire`] fails with the bind's
+//! `ACCESS_DENIED` instead of reporting [`super::Bound::AlreadyRunning`]. A
+//! pipe the Administrators group or LocalSystem owns is checked by its
+//! server's PID instead, since only an administrator could have created it.
+//! A squatted pipe still keeps the
+//! service from binding its name until it closes. Bind the name with
+//! [`super::socket::acquire`], which also restricts the pipe to its owner,
+//! SYSTEM and Administrators.
 //!
 //! Only Windows has this module. A Unix socket is a path below a per-user
 //! directory, which [`crate::ServiceIdentity::paths`] and [`crate::socket_path`]

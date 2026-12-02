@@ -168,7 +168,11 @@ impl<W: WriteHalf> WriterSlot<W> {
                 Some(written) => state.written = written,
                 None => state.failed = true,
             }
-            state.at_boundary = bytes.last().is_none_or(|byte| *byte == b'\n');
+            // An empty window sends nothing, so it leaves the boundary where
+            // the last byte the peer received put it.
+            if let Some(last) = bytes.last() {
+                state.at_boundary = *last == b'\n';
+            }
             return;
         }
         state.failed = true;
@@ -605,6 +609,23 @@ mod tests {
             1,
             "replacement lost client EOF"
         );
+    }
+
+    /// An empty window sends nothing, so it must not make a partial request
+    /// look finished, nor a finished one look partial.
+    #[test]
+    fn an_empty_window_keeps_the_request_boundary() {
+        let slot = WriterSlot::new(CountingSink::default());
+        slot.write_or_wait_for_replacement(b"");
+        assert_eq!(slot.try_pause(), Some(0));
+        slot.resume();
+        slot.write_or_wait_for_replacement(b"partial request");
+        assert_eq!(slot.try_pause(), None);
+        slot.write_or_wait_for_replacement(b"");
+        assert_eq!(slot.try_pause(), None, "paused inside a request");
+        slot.write_or_wait_for_replacement(b"\n");
+        slot.write_or_wait_for_replacement(b"");
+        assert_eq!(slot.try_pause(), Some(16));
     }
 
     #[test]

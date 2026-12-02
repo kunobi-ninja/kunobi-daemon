@@ -11,7 +11,7 @@ use kunobi_daemon::{
     control::ControlService,
     local::unix_socket::{self, Bound},
     peer::{Rejected, SameUser},
-    serve::serve,
+    serve::{ServeError, Served, serve},
     wire::{self, Health, Hello, capability},
 };
 use std::{
@@ -175,4 +175,120 @@ async fn a_reply_naming_another_process_is_rejected() {
         ),
         "{error:?}"
     );
+}
+
+/// Serve the control service, offering WATCH as well, until the lifecycle
+/// drains, and give running handlers a long drain budget.
+fn spawn_draining_service(
+    listener: tokio::net::UnixListener,
+) -> tokio::task::JoinHandle<Result<Served, ServeError>> {
+    let lifecycle = Arc::new(Lifecycle::default());
+    let service = Arc::new(ControlService::new(
+        Arc::clone(&lifecycle),
+        1,
+        "client-test".into(),
+        1,
+    ));
+    service.mark_ready();
+    tokio::spawn(
+        serve(
+            listener,
+            lifecycle,
+            Arc::new(Admission::new(Limits::default())),
+            SameUser,
+        )
+        .drain_budget(Duration::from_secs(60))
+        .run(
+            |()| Pool::Control,
+            move |stream, permit| {
+                let service = Arc::clone(&service);
+                async move {
+                    let _permit = permit;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                    let _ = service.serve(stream, &watch_offer(), deadline).await;
+                }
+            },
+        ),
+    )
+}
+
+fn watch_offer() -> Hello {
+    let mut offer = offer();
+    offer.supported |= capability::WATCH;
+    offer
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn after_a_drain_new_clients_are_refused_at_once_and_a_successor_can_bind() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, listener) = bind(dir.path());
+    let server = spawn_draining_service(listener);
+    // A peer that never negotiates keeps a handler running through the drain.
+    let idle = tokio::net::UnixStream::connect(&path).await.unwrap();
+    // Accepted after the idle peer, so its reply shows the idle one is served.
+    let endpoint = path.clone();
+    call(move || client::health(&endpoint, &offer(), None, soon()))
+        .await
+        .unwrap();
+    let endpoint = path.clone();
+    let health = call(move || client::drain(&endpoint, &offer(), None, soon()))
+        .await
+        .unwrap();
+    assert!(health.draining);
+    let endpoint = path.clone();
+    let error = call(move || {
+        client::health(
+            &endpoint,
+            &offer(),
+            None,
+            Instant::now() + Duration::from_secs(2),
+        )
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(error, RequestError::Unavailable(_)), "{error:?}");
+    assert!(error.is_transient());
+    // The endpoint is free for a successor while the incumbent drains.
+    assert!(matches!(
+        unix_socket::acquire(&path).unwrap(),
+        Bound::Won(_)
+    ));
+    drop(idle);
+    let served = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("the drain did not finish")
+        .unwrap()
+        .unwrap();
+    assert_eq!((served.admitted, served.aborted), (3, 0), "{served:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_watcher_does_not_hold_the_drain_open() {
+    use kunobi_daemon::{control::WatchClient, wire::LifecycleChange};
+    let dir = tempfile::tempdir().unwrap();
+    let (path, listener) = bind(dir.path());
+    let server = spawn_draining_service(listener);
+    let stream = tokio::net::UnixStream::connect(&path).await.unwrap();
+    let mut watcher = WatchClient::connect(
+        stream,
+        &watch_offer(),
+        tokio::time::Instant::now() + Duration::from_secs(5),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(watcher.snapshot().ready);
+    let endpoint = path.clone();
+    call(move || client::drain(&endpoint, &offer(), None, soon()))
+        .await
+        .unwrap();
+    let served = tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .expect("an idle watcher held the drain open")
+        .unwrap()
+        .unwrap();
+    assert_eq!((served.admitted, served.aborted), (2, 0), "{served:?}");
+    let event = watcher.changed().await.unwrap().unwrap();
+    assert_eq!(event.change, LifecycleChange::Draining);
+    assert!(watcher.changed().await.unwrap().is_none());
 }

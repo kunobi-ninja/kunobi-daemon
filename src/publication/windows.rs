@@ -227,6 +227,9 @@ unsafe extern "system" {
 /// Reopening by name could find no record while another publisher's rename
 /// is in progress. After `std::fs::rename` the record is reopened by name for
 /// the flush, through [`open_record`], which waits that out.
+///
+/// Errors from that reopen or the flush come after the rename, so they are
+/// marked as [`super::NotDurable`].
 pub(super) fn replace(file: File, from: &Path, to: &Path, durable: bool) -> io::Result<()> {
     replace_with(file, from, to, durable, rename_posix, File::sync_all)
 }
@@ -251,11 +254,13 @@ fn replace_with(
             drop(file);
             std::fs::rename(from, to)?;
             if durable {
-                flush(&open_record(OpenOptions::new().write(true), to)?)?;
+                open_record(OpenOptions::new().write(true), to)
+                    .and_then(|record| flush(&record))
+                    .map_err(super::not_durable)?;
             }
             Ok(())
         }
-        Ok(()) if durable => flush(&file),
+        Ok(()) if durable => flush(&file).map_err(super::not_durable),
         result => result,
     }
 }
@@ -648,18 +653,42 @@ mod tests {
         }
     }
 
-    /// A failed flush is reported. The record is in place, but may not
-    /// survive a crash.
+    /// A failed flush is reported as published but not durable: the record
+    /// is in place, but may not survive a crash.
     #[test]
-    fn a_failed_flush_is_returned() {
+    fn a_failed_flush_is_returned_as_published() {
         for posix in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let (record, temporary, file) = prepared(root.path());
-            let flush = |_: &File| -> io::Result<()> { Err(io::Error::other("flush failed")) };
+            let flush = |_: &File| -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::StorageFull, "flush failed"))
+            };
             let error = super::replace_with(file, &temporary, &record, true, rename(posix), flush)
                 .unwrap_err();
-            assert_eq!(error.to_string(), "flush failed", "posix: {posix}");
+            assert!(super::super::record_published(&error), "posix: {posix}");
+            assert_eq!(error.kind(), io::ErrorKind::StorageFull, "posix: {posix}");
+            let source = std::error::Error::source(error.get_ref().unwrap()).unwrap();
+            assert_eq!(source.to_string(), "flush failed", "posix: {posix}");
             assert_eq!(std::fs::read(&record).unwrap(), b"new");
+        }
+    }
+
+    /// A rename that fails, with or without the fallback, leaves the old
+    /// record, and its error is not one of a published record.
+    #[test]
+    fn a_failed_rename_is_not_published() {
+        for code in [super::ERROR_ACCESS_DENIED, super::ERROR_NOT_SUPPORTED] {
+            let root = tempfile::tempdir().unwrap();
+            let (record, temporary, file) = prepared(root.path());
+            // The fallback's own rename fails on the directory in the way.
+            std::fs::remove_file(&record).unwrap();
+            std::fs::create_dir(&record).unwrap();
+            std::fs::write(record.join("keep"), b"old").unwrap();
+            let refused = move |_: &File, _: &Path| Err(io::Error::from_raw_os_error(code));
+            let error =
+                super::replace_with(file, &temporary, &record, true, refused, sync).unwrap_err();
+            assert!(!super::super::record_published(&error), "code: {code}");
+            assert_eq!(std::fs::read(record.join("keep")).unwrap(), b"old");
         }
     }
 }

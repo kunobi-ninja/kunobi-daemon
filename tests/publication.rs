@@ -311,9 +311,50 @@ fn publication_options_set_the_mode_and_sync_the_directory() {
     publish_record(&record, b"plain").unwrap();
     let durable = RecordOptions::new().durable(true);
     let error = publish_record_with(&record, b"durable", durable).unwrap_err();
+    // The record is published, and the error says so.
+    assert!(kunobi_daemon::record_published(&error));
     assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    let marker = error.get_ref().unwrap();
+    assert!(marker.is::<kunobi_daemon::NotDurable>());
+    let source = std::error::Error::source(marker).unwrap();
+    let source = source.downcast_ref::<std::io::Error>().unwrap();
+    assert_eq!(source.raw_os_error(), Some(libc::EACCES));
+    assert_eq!(
+        error.to_string(),
+        format!("record published, but may not survive a crash: {source}")
+    );
+    // A slot reports the same.
+    let slot = kunobi_daemon::RecordSlot::new(&record).options(durable);
+    assert!(kunobi_daemon::record_published(
+        &slot.replace(b"slot").unwrap_err()
+    ));
     std::fs::set_permissions(&blind, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(std::fs::read(&record).unwrap(), b"durable");
+    assert_eq!(std::fs::read(&record).unwrap(), b"slot");
+}
+
+/// An error before the rename leaves the old record, and is not reported as
+/// published, with or without durability.
+#[test]
+fn an_error_before_the_rename_is_not_published() {
+    use kunobi_daemon::{RecordOptions, publish_record_with, record_published};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("occupied");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("keep"), b"existing").unwrap();
+    for durable in [false, true] {
+        let options = RecordOptions::new().durable(durable);
+        let error = publish_record_with(&path, b"candidate", options).unwrap_err();
+        assert!(!record_published(&error), "durable: {durable}");
+        assert_eq!(std::fs::read(path.join("keep")).unwrap(), b"existing");
+    }
+    // No parent directory: the temporary file cannot be created.
+    let missing = root.path().join("missing/discovery");
+    let error = publish_record_with(&missing, b"candidate", RecordOptions::new().durable(true))
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(!record_published(&error));
+    // Other custom errors are not mistaken for one.
+    assert!(!record_published(&std::io::Error::other("unrelated")));
 }
 
 #[test]

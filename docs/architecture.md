@@ -35,9 +35,10 @@ numeric agreement, not executable identity or authorship of a discovery record.
 
 `serve::serve(listener, lifecycle, admission, policy)` configures the accept loop.
 Set its `drain_budget`, then call `run(pool, handler)`. Authentication precedes
-capacity assignment. Its counts distinguish unauthenticated peers from full pools,
-and a fatal accept error retains those counts after handlers drain. Rejections
-are recorded when the lifecycle has observations attached.
+capacity assignment. Its counts distinguish unauthenticated peers from full pools
+and from peers turned away because draining started while they were checked.
+A fatal accept error starts the drain and retains those counts after handlers
+drain. Rejections are recorded when the lifecycle has observations attached.
 
 `client::health` and `client::drain` check the same-user peer, an optional expected
 PID, and the PID in the reply before accepting it. Credential-query failures,
@@ -197,7 +198,10 @@ selects an unverified candidate or automatically kills admitted work.
   or execute an explicit recovery policy; do not pretend A is still serving.
 - At selection, the adapter performs one atomic publication. It must not
   await after publication or conflate a failed convenience-copy update with failed
-  selection. Cancellation cannot roll back an application operation.
+  selection. Cancellation cannot roll back an application operation. A durable
+  publication can fail after the record is visible; `record_published` is true
+  for that error. The selection has then happened: return `Done` and report the
+  durability failure separately.
 - After selection, B is authoritative. A failed or pending retirement cannot
   authorize killing A while it holds obligations, selecting A again, or replaying
   requests whose outcomes are unknown. `Failure::committed` identifies this boundary.
@@ -265,10 +269,14 @@ sandboxes or mitigations, and callers must recheck before delegating work.
 `serve::serve` is the accept loop built on that flow. It authenticates each
 connection before taking an admission permit, so a rejected peer never holds
 capacity; picks the pool from the grant; pauses briefly when the process runs
-out of file descriptors; stops accepting when `Lifecycle` drains; and gives
-running handlers a drain budget before aborting them. It reports admitted,
-rejected, refused and aborted connections. Persistent connections use
+out of file descriptors; closes the listener as soon as `Lifecycle` drains; and
+gives running handlers a drain budget before aborting them. A client that
+connects during the drain is refused at once, which `client::health` reports as
+a transient `Unavailable`, and a successor can bind the endpoint. It reports
+admitted, rejected, refused and aborted connections. Persistent connections use
 `Lifecycle::unless_draining` to stop reading new requests once draining starts.
+A WATCH subscription ends with its draining event, so it does not hold the
+drain open.
 
 `client::request` (with `client::health` and `client::drain`) is the blocking
 control client built on that flow. Before trusting a reply it requires the
@@ -285,12 +293,30 @@ owner. A named pipe reports the other end's PID, the client to a server and
 the server to a client. A server reads its client's user from the connection
 itself by impersonating the client. Windows records that context from the
 last message the server read, so until the server has read from a client
-under dynamic context tracking there is none, and the server falls back to opening the client's
-PID, as a client always does for its server. A lookup by PID can describe an
-unrelated process when the peer has exited while another process holds its
-handle and the PID was reused. `Credentials::user_evidence` says which check
-answered, so a policy can require the connection's own. On every platform a
-passed or inherited descriptor carries the connection to another process.
+under dynamic context tracking there is none, and the server falls back to
+opening the client's PID. A lookup by PID can describe an unrelated process
+when the peer has exited while another process holds its handle and the PID
+was reused. `Credentials::user_evidence` says which check answered, so a
+policy can require the connection's own.
+
+A client starts from the pipe, not the PID. Any local user can create a pipe
+of any name, and a squatter could create one from a short-lived process and
+wait for one of the victim's processes to reuse that PID. The client reads
+the pipe's owner through its own handle, with `GetSecurityInfo`. Windows sets
+the owner from the token that created the pipe's first instance, and a token
+can only assign an owner it holds. An owner that is this process's token user
+or its token's default owner is the same user; an elevated administrator's
+objects can be owned by the Administrators group instead of the user. An
+owner that is the Administrators group or LocalSystem is what an elevated
+process or a service leaves, seen by a client that is not elevated, so the
+client then looks the server up by PID and reports `PidLookup`. Only a
+process that can already act as an administrator can create such a pipe. Any
+other owner is another user. A failed owner query is an error, never a
+fallback to the PID. The owner names who created the pipe, not the process
+serving this instance;
+SYSTEM and administrators may add instances to a pipe `socket::acquire`
+created. On every platform a passed or inherited descriptor carries the
+connection to another process.
 
 Byte counters and receipt boundaries do not establish exactly-once application
 execution. A relay may reconnect a transport; the application decides how to rebuild
@@ -319,11 +345,30 @@ Opening it while connected narrows that window; it does not prove the PID still
 names the original peer. Where no event exists (Linux before 5.3,
 a seccomp policy that refuses `pidfd_open`, FreeBSD for another user's process),
 the handle falls back to checking the PID and reports that it did.
-`process_state` answers once for a PID on the same mechanism. Unix listener acquisition secures the parent directory before
-binding, then sets the socket to 0600 without changing the process-wide umask.
-A persistent bind lock serializes stale-socket recovery and inode-checked cleanup.
-Only a refused connection to an actual socket permits reclaiming that endpoint.
-Permission errors, busy listeners and unrelated files do not authorize removal.
+`process_state` answers once for a PID on the same mechanism.
+
+Unix listener acquisition creates missing parent directories as 0700 and
+leaves the mode of an existing one alone, so binding `/run/x.sock` as root does
+not close `/run` to everyone. The socket is 0600 before another user could
+connect, without changing the process-wide umask. In a directory only the owner
+can enter it is bound in place. Otherwise it is bound in a fresh 0700 directory
+beside the final path and hard-linked into place, and a link never replaces an
+existing file.
+
+A persistent bind lock serializes stale-socket recovery and guarded cleanup.
+An existing socket is reclaimed only when a stream connection is refused and a
+datagram connection is refused too. The second check matters on macOS and the
+BSDs, which refuse a stream connection to a live listener whose accept queue is
+full just as they refuse one to a dead socket. A datagram connection fails with
+`EPROTOTYPE` while any stream socket is still bound to the file, so busy
+listeners do not authorize removal. The evidence is the kernel's, and it holds
+whether or not the owner keeps a `SocketGuard`. Permission errors and unrelated
+files do not authorize removal either.
+
+A `SocketGuard` removes the socket on drop only if the file still has the
+device, inode and times it recorded. Capture sets the modification time to the
+current time, so a successor's socket that reuses the inode number, as ext4 and
+XFS commonly do, does not match.
 
 A Unix socket path fits in 103 bytes on macOS and 107 on Linux, and the OS
 reports an overflow only as an invalid argument. `socket_path` checks it where
@@ -334,11 +379,15 @@ runtime. `ServiceIdentity::paths` does the same for `control.sock`. Bind and
 connect check again; an endpoint too long to address fails at once with
 `ConnectError::EndpointTooLong` instead of being retried until the deadline.
 
-Named pipes share one namespace across the machine, so a pipe named only after
-the service could be created first by another user. `local::pipe_name` builds a
+Named pipes share one namespace across the machine. `local::pipe_name` builds a
 Windows pipe name from the user SID in this process's token, never from the
 environment, and the service's UUID, profile, instance and endpoint name. The
-name is checked against the 256-character pipe path when it is built.
+name is checked against the 256-character pipe path when it is built. The SID
+keeps users' names apart but does not reserve them: another user can still
+create the pipe first. Unless that user can act as an administrator, clients
+reject the pipe because its owner is another user, and `socket::acquire`
+reports the bind's `ACCESS_DENIED` instead of a running service. The squatter still keeps the service from binding until its
+pipe closes.
 
 Windows `Duplex::connect_once_until` makes one immediate named-pipe attempt;
 `connect_until` owns any retries within the caller's deadline. An occupied
@@ -356,7 +405,10 @@ the lower-level atomic-write primitive for callers already holding shared owners
 are the original behaviour. A durable publication syncs the directory after the
 rename on Unix. Windows has no directory sync, so the record is flushed again
 after the rename, through the publisher's own handle: reopening it by name could
-find it missing while another publisher renames. `replace_if` and `remove_if` read the record and decide under
+find it missing while another publisher renames. An error from that step comes
+after the record is visible. It wraps `NotDurable`, keeps the failure's kind,
+and `record_published` is true for it; every earlier error leaves the old record
+in place. `replace_if` and `remove_if` read the record and decide under
 the slot lock, and `read` refuses anything but a regular file within the limit.
 On Windows no rename replaces a name atomically for an open running at the same
 time: the open can be refused, or find the name missing while a slow rename is
@@ -398,8 +450,8 @@ whether to adopt it. The answer, for now, is no.
 
 - **The bind is the election.** `unix_socket::acquire` and `windows_socket::acquire`
   decide which process runs by who holds the path, and stale-socket recovery may
-  reclaim a path only after a refused connection under the bind lock. With a
-  shared path the owner changes without a bind, so a successor that dies after
+  reclaim a path only once no socket is bound to it, checked under the bind
+  lock. With a shared path the owner changes without a bind, so a successor that dies after
   receiving the listener leaves a path no live process owns, and recovery has to
   tell "handed over" from "abandoned". Per-generation paths keep one owner per
   path for its whole life.

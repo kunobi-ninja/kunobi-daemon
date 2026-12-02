@@ -20,37 +20,58 @@ pub struct UnixDuplex {
     read_deadline: Cell<Option<Instant>>,
 }
 
-#[cfg(target_os = "linux")]
-const CHILD_SIGNAL: std::os::raw::c_int = 17;
-#[cfg(not(target_os = "linux"))]
-const CHILD_SIGNAL: std::os::raw::c_int = 20;
+/// SIGCHLD's current action: handler, flags and mask.
+fn child_action() -> io::Result<libc::sigaction> {
+    let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+    // SAFETY: a null new action makes sigaction only read. It writes the
+    // current action into `action`, a valid slot, or fails and writes nothing.
+    checked(unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) })?;
+    // SAFETY: sigaction succeeded, so it initialised `action`.
+    Ok(unsafe { action.assume_init() })
+}
 
-fn child_disposition(handler: usize) -> io::Result<usize> {
-    unsafe extern "C" {
-        fn signal(number: std::os::raw::c_int, handler: usize) -> usize;
-    }
-    // SAFETY: every caller passes SIG_DFL (0) or SIG_IGN (1), the two
-    // dispositions POSIX defines as constants rather than addresses, so no
-    // Rust code is ever installed on a signal stack. `signal` reports failure
-    // as SIG_ERR, checked below against `usize::MAX`.
-    let previous = unsafe { signal(CHILD_SIGNAL, handler) };
-    if previous == usize::MAX {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(previous)
-    }
+/// Install `action` for SIGCHLD.
+///
+/// `action` is either one [`child_action`] read, so the handler, flags and
+/// mask it installs are the ones the process had, or a [`disposition`].
+fn set_child_action(action: &libc::sigaction) -> io::Result<()> {
+    // SAFETY: `action` points to an initialised sigaction, and the old-action
+    // slot is null. Its handler is SIG_DFL, SIG_IGN, or a handler the process
+    // itself installed earlier with these same flags, read back by
+    // `child_action`; this crate never installs code of its own.
+    checked(unsafe { libc::sigaction(libc::SIGCHLD, action, std::ptr::null_mut()) }).map(drop)
+}
+
+/// The action for `handler`, SIG_DFL or SIG_IGN, with no flags and an empty
+/// mask.
+fn disposition(handler: libc::sighandler_t) -> libc::sigaction {
+    // SAFETY: sigaction is a plain C struct of integers, a signal set and, on
+    // some targets, an optional function pointer; all zeroes is a valid value
+    // of each, and means no flags.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = handler;
+    // SAFETY: sigemptyset only writes the set it is given, a valid field.
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    action
+}
+
+/// Whether the kernel reaps children as they exit under `action`, so they
+/// cannot be waited for: SIGCHLD ignored, or `SA_NOCLDWAIT` set.
+fn reaps_children(action: &libc::sigaction) -> bool {
+    action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0
 }
 
 /// The relay never waits for peer exit. Let the kernel reap it while this
 /// relay is idle on stdin, without another thread or periodic polling.
 pub fn auto_reap_children() -> io::Result<()> {
-    child_disposition(1).map(|_| ())
+    set_child_action(&disposition(libc::SIG_IGN))
 }
 
 /// Restore normal child waiting in the peer: it owns and verifies candidate
-/// child processes. This only calls async-signal-safe signal(2).
+/// child processes. This only calls async-signal-safe sigaction(2) and
+/// sigemptyset(3).
 pub fn restore_child_waiting() -> io::Result<()> {
-    child_disposition(0).map(|_| ())
+    set_child_action(&disposition(libc::SIG_DFL))
 }
 
 /// Spawn with normal child waiting, then restore the relay's reaping policy.
@@ -58,6 +79,12 @@ pub fn restore_child_waiting() -> io::Result<()> {
 /// Rust may wait for a failed exec's child inside `Command::spawn`. Ignoring
 /// SIGCHLD during that wait makes it panic instead of returning the exec error.
 /// The peer also inherits normal waiting without a fork-only pre-exec hook.
+///
+/// Only a process whose children the kernel reaps, because it ignores SIGCHLD
+/// or set `SA_NOCLDWAIT`, has its SIGCHLD action changed: to the default for
+/// the spawn, then back to exactly the action it had, flags and mask included.
+/// A process with the default action or its own handler keeps it throughout,
+/// so its handler sees every child exit.
 ///
 /// The spawn waits while this crate creates a listening socket, so the child
 /// cannot inherit one that is not yet close-on-exec; see
@@ -69,8 +96,8 @@ pub fn spawn_with_child_waiting(
 }
 
 /// Spawn as [`spawn_with_child_waiting`] does, and run `watch` on the child
-/// while SIGCHLD is still at its default. Until the child is waited for, its
-/// PID cannot name another process even if it has exited, so an exit handle
+/// while the kernel does not reap it. Until the child is waited for, its PID
+/// cannot name another process even if it has exited, so an exit handle
 /// opened here follows the child. With SIGCHLD ignored the kernel reaps the
 /// child as it exits, and the PID is free once that happens.
 ///
@@ -79,13 +106,17 @@ fn spawn_then<T>(
     command: &mut std::process::Command,
     watch: impl FnOnce(&std::process::Child) -> io::Result<T>,
 ) -> io::Result<(std::process::Child, T)> {
-    // Signal dispositions are process-wide. Serialize relay launches until
-    // both the previous policy and any exits during this window are handled.
+    // Signal actions are process-wide. Serialize relay launches until both
+    // the previous action and any exits during this window are handled.
     let _spawn = crate::spawn_lock::spawning();
-    let previous = child_disposition(0)?;
+    let previous = child_action()?;
+    let reaping = reaps_children(&previous);
+    if reaping {
+        set_child_action(&disposition(libc::SIG_DFL))?;
+    }
     let child = command.spawn().and_then(|child| watched(child, watch));
-    child_disposition(previous)?;
-    if previous == 1 {
+    if reaping {
+        set_child_action(&previous)?;
         reap_exited_children();
     }
     child
@@ -106,21 +137,15 @@ fn watched<T>(
 }
 
 fn reap_exited_children() {
-    unsafe extern "C" {
-        fn waitpid(
-            pid: std::os::raw::c_int,
-            status: *mut std::os::raw::c_int,
-            options: std::os::raw::c_int,
-        ) -> std::os::raw::c_int;
-    }
     // A peer can exit while SIGCHLD is temporarily default. Reap those
-    // zombies after restoring SIG_IGN; subsequent exits are kernel-reaped.
+    // zombies after restoring the reaping action; later exits are
+    // kernel-reaped.
     loop {
         // SAFETY: -1 selects any child of this process. POSIX allows a null
         // `stat_loc`, which discards the exit status rather than writing
-        // through the pointer. WNOHANG is 1 on both supported targets, so the
-        // call returns immediately instead of blocking here.
-        let pid = unsafe { waitpid(-1, std::ptr::null_mut(), 1) };
+        // through the pointer. WNOHANG makes the call return immediately
+        // instead of blocking here.
+        let pid = unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) };
         if pid > 0 {
             continue;
         }
@@ -133,44 +158,62 @@ fn reap_exited_children() {
 
 use std::os::fd::{AsRawFd, RawFd};
 
+/// Read a socket option the kernel returns as exactly one `T`.
+///
+/// Any other length is an error rather than a partly written `T`: the option
+/// read is not the one meant, as when a number names another option on this
+/// target.
+///
+/// # Safety
+///
+/// Every bit pattern must be a valid `T`, as it is for the C structs of
+/// integers that socket options return.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+unsafe fn socket_option<T>(fd: RawFd, level: libc::c_int, name: libc::c_int) -> io::Result<T> {
+    let size = std::mem::size_of::<T>();
+    let mut value = std::mem::MaybeUninit::<T>::zeroed();
+    let mut len = size as libc::socklen_t;
+    // SAFETY: `value` is a writable slot of `len` bytes, and `len` a valid
+    // in-out length. A number that is not an open socket fails with EBADF or
+    // ENOTSOCK and writes nothing.
+    checked(unsafe { libc::getsockopt(fd, level, name, value.as_mut_ptr().cast(), &mut len) })?;
+    if len as usize != size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("socket option {level}:{name} returned {len} bytes, not {size}"),
+        ));
+    }
+    // SAFETY: `value` started zeroed and the kernel wrote all of it. The
+    // caller guarantees that any bytes are a valid `T`.
+    Ok(unsafe { value.assume_init() })
+}
+
 /// The PID `LOCAL_PEERPID` reports: the socket's most recent owner.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn macos_peer_pid(fd: RawFd) -> io::Result<u32> {
-    use std::os::raw::{c_int, c_void};
-    unsafe extern "C" {
-        fn getsockopt(
-            socket: c_int,
-            level: c_int,
-            name: c_int,
-            value: *mut c_void,
-            len: *mut u32,
-        ) -> c_int;
-    }
-    const SOL_LOCAL: c_int = 0;
-    const LOCAL_PEERPID: c_int = 0x002;
-    let mut pid: c_int = 0;
-    let mut len = std::mem::size_of::<c_int>() as u32;
-    // SAFETY: `pid` and `len` point to correctly sized writable values and fd
-    // remains owned by `self` for the duration of the call.
-    let rc = unsafe {
-        getsockopt(
-            fd,
-            SOL_LOCAL,
-            LOCAL_PEERPID,
-            (&raw mut pid).cast(),
-            &raw mut len,
-        )
-    };
-    if rc == 0 && pid > 0 {
-        Ok(pid as u32)
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    // SAFETY: LOCAL_PEERPID returns a pid_t, an integer.
+    let pid: libc::pid_t = unsafe { socket_option(fd, libc::SOL_LOCAL, libc::LOCAL_PEERPID) }?;
+    u32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("LOCAL_PEERPID reported PID {pid}"),
+            )
+        })
 }
 
 /// [`Credentials`](crate::peer::Credentials) for a connected Unix socket. See
 /// [`super::peer`] for what they describe on each platform.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(target_vendor = "apple"))]
 pub(crate) fn fd_credentials(fd: RawFd) -> io::Result<crate::peer::Credentials> {
     let (pid, uid) = peer_credentials(fd)?;
     Ok(crate::peer::Credentials::new(
@@ -181,76 +224,134 @@ pub(crate) fn fd_credentials(fd: RawFd) -> io::Result<crate::peer::Credentials> 
 
 /// [`Credentials`](crate::peer::Credentials) for a connected Unix socket. See
 /// [`super::peer`] for what they describe on each platform.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) fn macos_credentials(fd: RawFd) -> io::Result<crate::peer::Credentials> {
     let same_user = macos_peer_uid(fd)? == own_uid();
     let pid = crate::ProcessId::new(macos_peer_pid(fd)?);
     Ok(crate::peer::Credentials::new(pid, same_user))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 pub(crate) use macos_credentials as fd_credentials;
 
-/// The peer's PID, when visible in this PID namespace, and its user ID.
-#[cfg(not(target_os = "macos"))]
+/// The peer's PID, when visible in this PID namespace, and its user ID, from
+/// `SO_PEERCRED`.
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn peer_credentials(fd: RawFd) -> io::Result<(Option<u32>, u32)> {
-    use std::os::raw::{c_int, c_void};
-    #[repr(C)]
-    struct UCred {
-        pid: c_int,
-        uid: u32,
-        gid: u32,
-    }
-    unsafe extern "C" {
-        fn getsockopt(
-            socket: c_int,
-            level: c_int,
-            name: c_int,
-            value: *mut c_void,
-            len: *mut u32,
-        ) -> c_int;
-    }
-    const SOL_SOCKET: c_int = 1;
-    const SO_PEERCRED: c_int = 17;
-    let mut cred = UCred {
-        pid: 0,
-        uid: 0,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<UCred>() as u32;
-    // SAFETY: `cred` and `len` are correctly sized writable values and fd is
-    // a live Unix-domain socket owned by the caller.
-    let rc = unsafe {
-        getsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_PEERCRED,
-            (&raw mut cred).cast(),
-            &raw mut len,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    // SAFETY: SO_PEERCRED returns a `ucred`, three integers.
+    let cred: libc::ucred = unsafe { socket_option(fd, libc::SOL_SOCKET, libc::SO_PEERCRED) }?;
     Ok((visible_pid(cred.pid), cred.uid))
 }
 
-/// The PID from `SO_PEERCRED`, or `None` for a peer outside this PID namespace:
-/// Linux then reports PID 0 with a valid user ID.
-#[cfg(not(target_os = "macos"))]
-fn visible_pid(raw: std::os::raw::c_int) -> Option<u32> {
+/// The peer's PID and user ID from `LOCAL_PEERCRED`. FreeBSD before 13
+/// reports no PID there, read as none.
+#[cfg(target_os = "freebsd")]
+fn freebsd_peer_credentials(fd: RawFd) -> io::Result<(Option<u32>, u32)> {
+    // SAFETY: LOCAL_PEERCRED returns an `xucred`: integers, and a union of a
+    // PID with an unused pointer.
+    let cred: libc::xucred = unsafe { socket_option(fd, libc::SOL_LOCAL, libc::LOCAL_PEERCRED) }?;
+    if cred.cr_version != libc::XUCRED_VERSION {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("LOCAL_PEERCRED returned xucred version {}", cred.cr_version),
+        ));
+    }
+    // SAFETY: the union started zeroed and both of its members are plain
+    // data, so its PID is initialised whichever one the kernel wrote.
+    let pid = unsafe { cred.cr_pid__c_anonymous_union.cr_pid };
+    Ok((visible_pid(pid), cred.cr_uid))
+}
+
+#[cfg(target_os = "freebsd")]
+use freebsd_peer_credentials as peer_credentials;
+
+/// The peer's PID and user ID from `SO_PEERCRED`.
+#[cfg(target_os = "openbsd")]
+fn openbsd_peer_credentials(fd: RawFd) -> io::Result<(Option<u32>, u32)> {
+    // SAFETY: SO_PEERCRED returns a `sockpeercred`, three integers.
+    let cred: libc::sockpeercred =
+        unsafe { socket_option(fd, libc::SOL_SOCKET, libc::SO_PEERCRED) }?;
+    Ok((visible_pid(cred.pid), cred.uid))
+}
+
+#[cfg(target_os = "openbsd")]
+use openbsd_peer_credentials as peer_credentials;
+
+/// The peer's PID and effective user ID from `LOCAL_PEEREID`.
+#[cfg(target_os = "netbsd")]
+fn netbsd_peer_credentials(fd: RawFd) -> io::Result<(Option<u32>, u32)> {
+    // NetBSD's own getpeereid(3) reads LOCAL_PEEREID at level 0, the local
+    // domain's level, which libc does not name on NetBSD.
+    const SOL_LOCAL: libc::c_int = 0;
+    // SAFETY: LOCAL_PEEREID returns an `unpcbid`, three integers.
+    let id: libc::unpcbid = unsafe { socket_option(fd, SOL_LOCAL, libc::LOCAL_PEEREID) }?;
+    Ok((visible_pid(id.unp_pid), id.unp_euid))
+}
+
+#[cfg(target_os = "netbsd")]
+use netbsd_peer_credentials as peer_credentials;
+
+/// The peer's user ID from `getpeereid`. DragonFly reports no PID there.
+#[cfg(target_os = "dragonfly")]
+fn dragonfly_peer_credentials(fd: RawFd) -> io::Result<(Option<u32>, u32)> {
+    let (mut uid, mut gid) = (0, 0);
+    // SAFETY: both output pointers are valid writable IDs. A number that is
+    // not an open socket fails and writes nothing.
+    checked(unsafe { libc::getpeereid(fd, &mut uid, &mut gid) })?;
+    Ok((None, uid))
+}
+
+#[cfg(target_os = "dragonfly")]
+use dragonfly_peer_credentials as peer_credentials;
+
+/// No peer-credential call is read on this system, so every check fails
+/// rather than guessing at a same-user peer.
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+fn unsupported_peer_credentials(_fd: RawFd) -> io::Result<(Option<u32>, u32)> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "reading a Unix socket peer's credentials is not supported on this system",
+    ))
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)))]
+use unsupported_peer_credentials as peer_credentials;
+
+/// The PID the kernel reported, or `None` for none: Linux reports PID 0, with
+/// a valid user ID, for a peer outside this PID namespace.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+fn visible_pid(raw: libc::pid_t) -> Option<u32> {
     u32::try_from(raw).ok().filter(|pid| *pid > 0)
 }
 
 /// Current effective OS user ID.
 pub(crate) fn own_uid() -> u32 {
-    unsafe extern "C" {
-        fn geteuid() -> u32;
-    }
     // SAFETY: geteuid takes no arguments and dereferences nothing. POSIX
     // specifies it as always successful, so there is no error case and no
     // errno to read afterwards.
-    unsafe { geteuid() }
+    unsafe { libc::geteuid() }
 }
 
 /// Open or create a lock file private to the effective user.
@@ -283,14 +384,12 @@ pub(crate) fn open_private(path: &std::path::Path) -> io::Result<std::fs::File> 
 }
 
 /// The user `getpeereid` reports for a connected socket, captured at connect.
-#[cfg(target_os = "macos")]
+#[cfg(target_vendor = "apple")]
 fn macos_peer_uid(fd: RawFd) -> io::Result<u32> {
-    unsafe extern "C" {
-        fn getpeereid(fd: RawFd, uid: *mut u32, gid: *mut u32) -> i32;
-    }
     let (mut uid, mut gid) = (0, 0);
-    // SAFETY: fd is a live socket; both output pointers are valid u32 values.
-    if unsafe { getpeereid(fd, &mut uid, &mut gid) } != 0 {
+    // SAFETY: both output pointers are valid writable IDs. A number that is
+    // not an open socket fails and writes nothing.
+    if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(uid)
@@ -303,9 +402,6 @@ fn macos_peer_uid(fd: RawFd) -> io::Result<u32> {
 /// has not been waited for as alive.
 pub(crate) fn signal_state(pid: u32) -> super::ProcessState {
     use super::ProcessState;
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
     if pid == 0 || pid > i32::MAX as u32 {
         return ProcessState::Unknown;
     }
@@ -319,7 +415,7 @@ pub(crate) fn signal_state(pid: u32) -> super::ProcessState {
         return ProcessState::Exited;
     }
     // SAFETY: signal 0 checks process existence without delivering a signal.
-    if unsafe { kill(pid as i32, 0) } == 0 {
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
         return ProcessState::Alive;
     }
     liveness_from_errno(io::Error::last_os_error().raw_os_error())
@@ -329,11 +425,9 @@ pub(crate) fn signal_state(pid: u32) -> super::ProcessState {
 /// exists that this user may not signal. Anything else proves nothing.
 fn liveness_from_errno(errno: Option<i32>) -> super::ProcessState {
     use super::ProcessState;
-    const EPERM: i32 = 1;
-    const ESRCH: i32 = 3;
     match errno {
-        Some(ESRCH) => ProcessState::Exited,
-        Some(EPERM) => ProcessState::Alive,
+        Some(libc::ESRCH) => ProcessState::Exited,
+        Some(libc::EPERM) => ProcessState::Alive,
         _ => ProcessState::Unknown,
     }
 }
@@ -342,14 +436,10 @@ fn liveness_from_errno(errno: Option<i32>) -> super::ProcessState {
 /// does to its foreground group. Test support for the launch module.
 #[cfg(all(test, feature = "launch"))]
 pub(crate) fn interrupt_process_group(pgid: u32) -> io::Result<()> {
-    unsafe extern "C" {
-        fn kill(pid: i32, signal: i32) -> i32;
-    }
-    const SIGINT: i32 = 2;
-    let pgid = i32::try_from(pgid).map_err(|_| io::ErrorKind::InvalidInput)?;
+    let pgid = libc::pid_t::try_from(pgid).map_err(|_| io::ErrorKind::InvalidInput)?;
     // SAFETY: a negative PID addresses the process group; the caller passes
     // the ID of a group it created for the test.
-    if unsafe { kill(-pgid, SIGINT) } == 0 {
+    if unsafe { libc::kill(-pgid, libc::SIGINT) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
@@ -555,7 +645,6 @@ pub(crate) fn inheritable_pipe() -> (std::fs::File, std::fs::File) {
 fn mark_inherited_descriptors_cloexec(limit: libc::c_int) {
     #[cfg(target_os = "linux")]
     {
-        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
         // SAFETY: close_range with CLOSE_RANGE_CLOEXEC only sets a flag on
         // this process's descriptors; it frees nothing. Linux 5.11 and later
         // support it; older kernels return ENOSYS or EINVAL and the loop
@@ -565,7 +654,7 @@ fn mark_inherited_descriptors_cloexec(limit: libc::c_int) {
                 libc::SYS_close_range,
                 3 as libc::c_uint,
                 libc::c_uint::MAX,
-                CLOSE_RANGE_CLOEXEC,
+                libc::CLOSE_RANGE_CLOEXEC,
             )
         } == 0;
         if done {
@@ -589,17 +678,12 @@ fn mark_inherited_descriptors_cloexec(limit: libc::c_int) {
 /// credentials of a live connection to that peer, and prefer draining: a PID
 /// can be reused once its process has exited.
 pub fn terminate_legacy_peer(pid: crate::ProcessId) -> io::Result<()> {
-    use std::os::raw::c_int;
-    unsafe extern "C" {
-        fn kill(pid: c_int, signal: c_int) -> c_int;
-    }
-    const SIGTERM: c_int = 15;
     // A PID above i32::MAX would turn negative and address a process group.
-    let pid = c_int::try_from(pid.get())
+    let pid = libc::pid_t::try_from(pid.get())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "PID out of range"))?;
     // SAFETY: kill takes two integers and dereferences nothing; `pid` is
     // positive, so it names one process rather than a group.
-    if unsafe { kill(pid, SIGTERM) } == 0 {
+    if unsafe { libc::kill(pid, libc::SIGTERM) } == 0 {
         Ok(())
     } else {
         Err(io::Error::last_os_error())
@@ -969,11 +1053,11 @@ mod tests {
             .unwrap()
             .unwrap();
         use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(15));
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
         let missing = crate::ProcessId::new(i32::MAX as u32).unwrap();
         assert_eq!(
             terminate_legacy_peer(missing).unwrap_err().raw_os_error(),
-            Some(3)
+            Some(libc::ESRCH)
         );
     }
 
@@ -1077,6 +1161,10 @@ mod tests {
         assert_eq!(signal_state(std::process::id()), ProcessState::Alive);
         assert_eq!(signal_state(0), ProcessState::Unknown);
         assert_eq!(signal_state(u32::MAX), ProcessState::Unknown);
+        // The largest PID kill(2) can name as one process is still asked
+        // about; one more would turn negative and name a process group.
+        assert_eq!(signal_state(i32::MAX as u32), ProcessState::Exited);
+        assert_eq!(signal_state(i32::MAX as u32 + 1), ProcessState::Unknown);
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
         child.wait().unwrap();
@@ -1122,19 +1210,258 @@ mod tests {
         );
     }
 
+    /// Run the ignored test `name` alone in a new process of this test
+    /// binary, and fail if it fails.
+    ///
+    /// SIGCHLD's action is process-wide. Changed while other tests run as
+    /// threads of one process, as `cargo test` runs them, it would have the
+    /// kernel reap their children before they wait for them.
+    fn in_own_process(name: &str) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("local::unix::tests::{name}"),
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{name} failed: {}\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // A filter that matches nothing also exits successfully.
+        assert!(stdout.contains("1 passed"), "{name} did not run:\n{stdout}");
+    }
+
+    /// SIGCHLD's action, read with sigaction(2).
+    fn sigchld_action() -> libc::sigaction {
+        let mut action = std::mem::MaybeUninit::<libc::sigaction>::uninit();
+        // SAFETY: a null new action only reads the current one into `action`.
+        let read = unsafe { libc::sigaction(libc::SIGCHLD, std::ptr::null(), action.as_mut_ptr()) };
+        assert_eq!(read, 0);
+        // SAFETY: sigaction succeeded, so it initialised `action`.
+        unsafe { action.assume_init() }
+    }
+
+    /// Install `action` for SIGCHLD.
+    fn install_sigchld(action: &libc::sigaction) {
+        // SAFETY: `action` is SIG_DFL, SIG_IGN or `on_child_exit`, which does
+        // nothing and so is safe to run as a handler.
+        let set = unsafe { libc::sigaction(libc::SIGCHLD, action, std::ptr::null_mut()) };
+        assert_eq!(set, 0);
+    }
+
+    /// A host's own SIGCHLD handler, installed as Tokio's is: three
+    /// arguments, `SA_SIGINFO` and more flags, and a mask.
+    fn install_host_handler(extra_flags: libc::c_int) -> libc::sigaction {
+        extern "C" fn on_child_exit(_: libc::c_int, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+        }
+        let mut action = disposition(libc::SIG_DFL);
+        action.sa_sigaction = on_child_exit as *const () as libc::sighandler_t;
+        action.sa_flags = libc::SA_SIGINFO | libc::SA_NOCLDSTOP | libc::SA_RESTART | extra_flags;
+        // SAFETY: sigaddset only writes the set it is given.
+        let added = unsafe { libc::sigaddset(&mut action.sa_mask, libc::SIGUSR1) };
+        assert_eq!(added, 0);
+        install_sigchld(&action);
+        sigchld_action()
+    }
+
+    /// Whether `left` and `right` install the same handler, flags and mask.
+    fn same_action(left: &libc::sigaction, right: &libc::sigaction) -> bool {
+        let masked = |action: &libc::sigaction, signal| {
+            // SAFETY: sigismember only reads the set it is given.
+            unsafe { libc::sigismember(&action.sa_mask, signal) }
+        };
+        left.sa_sigaction == right.sa_sigaction
+            && left.sa_flags == right.sa_flags
+            && [libc::SIGUSR1, libc::SIGUSR2, libc::SIGTERM, libc::SIGHUP]
+                .into_iter()
+                .all(|signal| masked(left, signal) == masked(right, signal))
+    }
+
+    /// Block until `child` has exited, leaving it unreaped.
+    fn wait_for_exit_unreaped(child: &std::process::Child) -> io::Result<()> {
+        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
+        loop {
+            // SAFETY: `info` is a writable siginfo_t. WNOWAIT leaves the
+            // child waitable, so its owner still reaps it.
+            let waited = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    child.id() as libc::id_t,
+                    info.as_mut_ptr(),
+                    libc::WEXITED | libc::WNOWAIT,
+                )
+            };
+            match checked(waited) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                other => return other.map(drop),
+            }
+        }
+    }
+
+    /// Whether `pid` is still an unreaped child of this process. Reaps it.
+    fn reap_zombie(pid: u32) -> bool {
+        let pid = pid as libc::pid_t;
+        // SAFETY: a null status is allowed and WNOHANG makes this return at
+        // once.
+        let reaped = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+        reaped == pid
+    }
+
+    #[test]
+    fn a_spawn_keeps_the_hosts_sigchld_handler_flags_and_mask() {
+        in_own_process("a_spawn_keeps_the_hosts_sigchld_handler_flags_and_mask_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: changes the process-wide SIGCHLD action"]
+    fn a_spawn_keeps_the_hosts_sigchld_handler_flags_and_mask_fixture() {
+        let host = install_host_handler(0);
+        let mut command = std::process::Command::new("true");
+        let mut child = spawn_with_child_waiting(&mut command).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(
+            same_action(&sigchld_action(), &host),
+            "the spawn replaced the host's SIGCHLD action"
+        );
+        // A failed exec takes the same path.
+        let mut missing = std::process::Command::new("/nonexistent/kunobi-daemon-test");
+        assert!(spawn_with_child_waiting(&mut missing).is_err());
+        assert!(same_action(&sigchld_action(), &host));
+    }
+
+    #[test]
+    fn a_hosts_sigchld_handler_stays_installed_during_the_spawn() {
+        in_own_process("a_hosts_sigchld_handler_stays_installed_during_the_spawn_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: changes the process-wide SIGCHLD action"]
+    fn a_hosts_sigchld_handler_stays_installed_during_the_spawn_fixture() {
+        let host = install_host_handler(0);
+        let mut command = std::process::Command::new("true");
+        let (mut child, during) = spawn_then(&mut command, |_| Ok(sigchld_action())).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert!(
+            same_action(&during, &host),
+            "child exits during the spawn would not reach the host's handler"
+        );
+    }
+
+    #[test]
+    fn an_ignoring_process_waits_for_its_spawn_and_reaps_it_afterwards() {
+        in_own_process("an_ignoring_process_waits_for_its_spawn_and_reaps_it_afterwards_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: changes the process-wide SIGCHLD action"]
+    fn an_ignoring_process_waits_for_its_spawn_and_reaps_it_afterwards_fixture() {
+        auto_reap_children().unwrap();
+        let mut command = std::process::Command::new("true");
+        let (child, during) = spawn_then(&mut command, |child| {
+            // Exits while waitable, so it is a zombie until reaped.
+            wait_for_exit_unreaped(child)?;
+            Ok(sigchld_action())
+        })
+        .unwrap();
+        assert_eq!(during.sa_sigaction, libc::SIG_DFL);
+        assert_eq!(sigchld_action().sa_sigaction, libc::SIG_IGN);
+        assert!(!reap_zombie(child.id()), "the spawn left a zombie");
+    }
+
+    #[test]
+    fn a_process_with_nocldwait_waits_for_its_spawn_and_gets_its_action_back() {
+        in_own_process(
+            "a_process_with_nocldwait_waits_for_its_spawn_and_gets_its_action_back_fixture",
+        );
+    }
+
+    #[test]
+    #[ignore = "child fixture: changes the process-wide SIGCHLD action"]
+    fn a_process_with_nocldwait_waits_for_its_spawn_and_gets_its_action_back_fixture() {
+        let host = install_host_handler(libc::SA_NOCLDWAIT);
+        let mut command = std::process::Command::new("true");
+        let (child, during) = spawn_then(&mut command, |child| {
+            wait_for_exit_unreaped(child)?;
+            Ok(sigchld_action())
+        })
+        .unwrap();
+        assert_eq!(during.sa_sigaction, libc::SIG_DFL);
+        assert_eq!(during.sa_flags & libc::SA_NOCLDWAIT, 0);
+        assert!(same_action(&sigchld_action(), &host));
+        assert!(!reap_zombie(child.id()), "the spawn left a zombie");
+    }
+
+    #[test]
+    fn only_ignoring_sigchld_or_nocldwait_reaps_children() {
+        assert!(!reaps_children(&disposition(libc::SIG_DFL)));
+        assert!(reaps_children(&disposition(libc::SIG_IGN)));
+        let mut no_wait = disposition(libc::SIG_DFL);
+        no_wait.sa_flags = libc::SA_NOCLDWAIT;
+        assert!(reaps_children(&no_wait));
+        let mut stop_only = disposition(libc::SIG_DFL);
+        stop_only.sa_flags = libc::SA_NOCLDSTOP;
+        assert!(!reaps_children(&stop_only));
+    }
+
+    #[test]
+    fn restoring_child_waiting_clears_an_ignored_sigchld() {
+        in_own_process("restoring_child_waiting_clears_an_ignored_sigchld_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: changes the process-wide SIGCHLD action"]
+    fn restoring_child_waiting_clears_an_ignored_sigchld_fixture() {
+        auto_reap_children().unwrap();
+        assert_eq!(sigchld_action().sa_sigaction, libc::SIG_IGN);
+        restore_child_waiting().unwrap();
+        let action = sigchld_action();
+        assert_eq!(action.sa_sigaction, libc::SIG_DFL);
+        assert!(!reaps_children(&action));
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    #[test]
+    fn a_socket_option_of_another_size_is_refused() {
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let fd = stream.as_raw_fd();
+        // SAFETY: SO_TYPE returns an int; any bytes are a valid int array.
+        let kind: libc::c_int =
+            unsafe { socket_option(fd, libc::SOL_SOCKET, libc::SO_TYPE) }.unwrap();
+        assert_eq!(kind, libc::SOCK_STREAM);
+        // An int read where three were expected, as SO_PEERCRED's number on
+        // Linux powerpc names SO_SNDLOWAT and returned four bytes of a ucred.
+        // SAFETY: as above.
+        let error =
+            unsafe { socket_option::<[libc::c_int; 3]>(fd, libc::SOL_SOCKET, libc::SO_TYPE) }
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
     #[test]
     fn a_new_session_child_leads_its_own_session_and_process_group() {
-        unsafe extern "C" {
-            fn getsid(pid: i32) -> i32;
-            fn getpgid(pid: i32) -> i32;
-        }
         let mut command = std::process::Command::new("sleep");
         command.arg("30");
         let mut child = spawn_in_new_session(&mut command).unwrap();
         let pid = child.id() as i32;
         // SAFETY: both only read the session and group IDs of a live PID
         // (our child, not yet waited) and of this process (0).
-        let (child_sid, child_pgid, own_sid) = unsafe { (getsid(pid), getpgid(pid), getsid(0)) };
+        let (child_sid, child_pgid, own_sid) =
+            unsafe { (libc::getsid(pid), libc::getpgid(pid), libc::getsid(0)) };
         child.kill().unwrap();
         child.wait().unwrap();
         assert_eq!(child_sid, pid, "not a session leader");
@@ -1145,9 +1472,12 @@ mod tests {
     #[test]
     fn a_process_this_user_may_not_signal_is_alive_not_exited() {
         use super::super::ProcessState;
-        assert_eq!(liveness_from_errno(Some(1)), ProcessState::Alive);
-        assert_eq!(liveness_from_errno(Some(3)), ProcessState::Exited);
-        assert_eq!(liveness_from_errno(Some(22)), ProcessState::Unknown);
+        assert_eq!(liveness_from_errno(Some(libc::EPERM)), ProcessState::Alive);
+        assert_eq!(liveness_from_errno(Some(libc::ESRCH)), ProcessState::Exited);
+        assert_eq!(
+            liveness_from_errno(Some(libc::EINVAL)),
+            ProcessState::Unknown
+        );
         assert_eq!(liveness_from_errno(None), ProcessState::Unknown);
     }
 
@@ -1430,7 +1760,16 @@ mod tests {
     }
 }
 
-#[cfg(all(test, not(target_os = "macos")))]
+#[cfg(all(
+    test,
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )
+))]
 mod visible_pid_tests {
     use super::visible_pid;
 

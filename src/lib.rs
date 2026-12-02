@@ -51,7 +51,9 @@ pub use ownership::ProcessLock;
 pub use pid::ProcessId;
 #[cfg(feature = "local")]
 pub use publication::ensure_private_dir;
-pub use publication::{RecordOptions, RecordSlot, publish_record, publish_record_with};
+pub use publication::{
+    NotDurable, RecordOptions, RecordSlot, publish_record, publish_record_with, record_published,
+};
 #[cfg(feature = "async")]
 pub use upgrade::{UpgradeError, ensure_current};
 

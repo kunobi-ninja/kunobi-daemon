@@ -71,7 +71,7 @@ fn peer_fixture_process() {
             server_evidence.same_user,
             server_evidence.user_evidence
         ),
-        (ProcessId::new(server), true, CLIENT_USER_EVIDENCE)
+        (ProcessId::new(server), true, UserEvidence::Connection)
     );
     let accepted = authenticate(
         &stream,
@@ -82,14 +82,6 @@ fn peer_fixture_process() {
     stream.write_all(&std::process::id().to_le_bytes()).unwrap();
     let _ = stream.read(&mut [0u8; 1]);
 }
-
-/// Where a client's check of its server's user comes from. A named pipe gives
-/// a client no call that reads the server's context.
-const CLIENT_USER_EVIDENCE: UserEvidence = if cfg!(windows) {
-    UserEvidence::PidLookup
-} else {
-    UserEvidence::Connection
-};
 
 /// The parent's checks on the connection it accepted from `child`, which
 /// wrote before they ran.
