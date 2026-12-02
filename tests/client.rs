@@ -15,6 +15,7 @@ use kunobi_daemon::{
     wire::{self, Health, Hello, capability},
 };
 use std::{
+    io,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -235,17 +236,34 @@ async fn after_a_drain_new_clients_are_refused_at_once_and_a_successor_can_bind(
         .await
         .unwrap();
     assert!(health.draining);
-    let endpoint = path.clone();
-    let error = call(move || {
-        client::health(
-            &endpoint,
-            &offer(),
-            None,
-            Instant::now() + Duration::from_secs(2),
-        )
-    })
-    .await
-    .unwrap_err();
+    // The accept loop closes the listener just after draining starts. A
+    // connect made before then is either refused by the server as draining
+    // or queued and reset when the listener closes. Within a short window
+    // every new client is refused at connect.
+    let refused_by = Instant::now() + Duration::from_secs(2);
+    let error = loop {
+        let endpoint = path.clone();
+        let error = call(move || {
+            client::health(
+                &endpoint,
+                &offer(),
+                None,
+                Instant::now() + Duration::from_secs(2),
+            )
+        })
+        .await
+        .unwrap_err();
+        let queued = matches!(
+            &error,
+            RequestError::Protocol(error) if wire::Refused::of(error).is_some() || matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+            )
+        );
+        if !queued || Instant::now() >= refused_by {
+            break error;
+        }
+    };
     assert!(matches!(error, RequestError::Unavailable(_)), "{error:?}");
     assert!(error.is_transient());
     // The endpoint is free for a successor while the incumbent drains.
