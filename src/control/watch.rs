@@ -72,8 +72,11 @@ impl ControlService {
     /// Close admission and announce retirement. Existing requests keep their
     /// leases; the caller still owns draining and process shutdown.
     pub fn mark_retiring(&self) {
-        self.lifecycle.start_drain();
+        // Drain and retire under the channel's lock, which WATCH holds while
+        // it reads both: a stream ends with its first draining event, so it
+        // must not see this drain without the retirement.
         self.events.0.send_if_modified(|state| {
+            self.lifecycle.start_drain();
             if state.retiring {
                 return false;
             }
@@ -104,8 +107,12 @@ impl ControlService {
         let mut previous: Option<LifecycleEvent> = None;
         let mut sequence = 0u64;
         loop {
-            let published = changes.borrow_and_update().clone();
-            let draining = self.lifecycle.snapshot().draining;
+            // Read the drain under the channel's lock; `mark_retiring` changes
+            // both under it.
+            let (published, draining) = {
+                let published = changes.borrow_and_update();
+                (published.clone(), self.lifecycle.snapshot().draining)
+            };
             let mut event = LifecycleEvent {
                 process_id: self.process_id,
                 generation: self.generation,
@@ -123,7 +130,11 @@ impl ControlService {
                         event.ready != old.ready && event.ready,
                         LifecycleChange::Ready,
                     ),
-                    (event.draining != old.draining, LifecycleChange::Draining),
+                    // Retiring implies draining, so it names both changes.
+                    (
+                        event.draining != old.draining && event.retiring == old.retiring,
+                        LifecycleChange::Draining,
+                    ),
                     (
                         event.selected_generation != old.selected_generation,
                         LifecycleChange::SelectionChanged,
@@ -164,6 +175,11 @@ impl ControlService {
             tokio::time::timeout(Duration::from_secs(5), session.send(&frame))
                 .await
                 .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+            // Admission never reopens, and a subscriber held open past this
+            // point would keep the accept loop's drain from finishing.
+            if event.draining {
+                return Ok(());
+            }
             previous = Some(event);
         }
     }
@@ -179,11 +195,16 @@ impl ControlService {
 /// executable or any discovery record. Cancelling `changed` poisons the
 /// underlying framed session; drop it and reconnect rather than continuing from
 /// a partial frame.
+///
+/// The server ends the stream after the first event that reports draining.
+/// `changed` then returns `Ok(None)`; read discovery again to find the next
+/// process.
 pub struct WatchClient<S> {
     session: wire::AsyncSession<S>,
     request: Control,
     latest: LifecycleEvent,
     failed: bool,
+    ended: bool,
 }
 impl<S: AsyncRead + AsyncWrite + Unpin> WatchClient<S> {
     /// Negotiate, subscribe, and receive the initial snapshot under one deadline.
@@ -210,6 +231,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WatchClient<S> {
                 request,
                 latest,
                 failed: false,
+                ended: false,
             }))
         })
         .await
@@ -222,12 +244,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WatchClient<S> {
     }
 
     /// Wait for new state. There is no background polling or idle timeout.
-    pub async fn changed(&mut self) -> io::Result<&LifecycleEvent> {
+    ///
+    /// `None` means the server ended the stream after reporting draining. A
+    /// stream that ends before draining is an error.
+    pub async fn changed(&mut self) -> io::Result<Option<&LifecycleEvent>> {
         if self.failed {
             return Err(invalid("WATCH failed; reconnect"));
         }
+        if self.ended {
+            return Ok(None);
+        }
         self.failed = true;
-        let event = decode_event(&self.session.receive().await?, &self.request)?;
+        let Some(reply) = self.session.receive_or_end().await? else {
+            if !self.latest.draining {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "WATCH ended before draining",
+                ));
+            }
+            self.failed = false;
+            self.ended = true;
+            return Ok(None);
+        };
+        let event = decode_event(&reply, &self.request)?;
         if self.latest.sequence.checked_add(1) != Some(event.sequence)
             || event.process_id != self.latest.process_id
             || event.generation != self.latest.generation
@@ -242,7 +281,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WatchClient<S> {
         }
         self.latest = event;
         self.failed = false;
-        Ok(&self.latest)
+        Ok(Some(&self.latest))
     }
 }
 

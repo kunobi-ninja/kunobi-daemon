@@ -131,4 +131,66 @@ mod tests {
             "{served:?}"
         );
     }
+
+    #[tokio::test]
+    async fn draining_closes_the_pipe_before_handlers_finish() {
+        let name = format!("daemon-serve-closing-{}", std::process::id());
+        let Bound::Won(listener) = acquire_tokio(Path::new(&name)).await.unwrap() else {
+            panic!("first owner")
+        };
+        let lifecycle = Arc::new(Lifecycle::default());
+        let (started, mut running) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        let finish = Arc::clone(&release);
+        let server = tokio::spawn(
+            serve(
+                listener,
+                Arc::clone(&lifecycle),
+                Arc::new(Admission::new(Limits::default())),
+                SameUser,
+            )
+            .drain_budget(Duration::from_secs(60))
+            .run(
+                |()| Pool::Application,
+                move |_connection, permit| {
+                    let started = started.clone();
+                    let finish = Arc::clone(&finish);
+                    async move {
+                        let _permit = permit;
+                        started.send(()).unwrap();
+                        finish.notified().await;
+                    }
+                },
+            ),
+        );
+        let connect =
+            move || Stream::connect(name.as_str().to_ns_name::<GenericNamespaced>().unwrap());
+        let first = tokio::task::spawn_blocking(connect.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        running.recv().await.unwrap();
+        lifecycle.start_drain();
+        // Once the loop closes its pipe instances, nothing answers the name.
+        let refused = tokio::time::timeout(BUDGET, async {
+            loop {
+                match tokio::task::spawn_blocking(connect.clone()).await.unwrap() {
+                    Ok(_) => tokio::task::yield_now().await,
+                    Err(error) => return error,
+                }
+            }
+        })
+        .await
+        .expect("the pipe stayed open while a handler drained");
+        assert!(crate::local::is_transient(&refused), "{refused:?}");
+        assert!(!server.is_finished());
+        drop(first);
+        release.notify_one();
+        let served = tokio::time::timeout(BUDGET, server)
+            .await
+            .expect("the accept loop did not drain")
+            .unwrap()
+            .unwrap();
+        assert_eq!((served.admitted, served.aborted), (1, 0), "{served:?}");
+    }
 }

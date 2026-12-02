@@ -128,6 +128,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncSession<S> {
         Ok(message)
     }
 
+    /// Receive one operation, or `None` when the peer closed the connection
+    /// cleanly between frames. A connection closed inside a frame is an
+    /// error. The session cannot be used after either end.
+    pub(crate) async fn receive_or_end(&mut self) -> io::Result<Option<Control>> {
+        self.usable()?;
+        self.failed = true;
+        let mut length = [0; 4];
+        if self.io.read(&mut length[..1]).await? == 0 {
+            return Ok(None);
+        }
+        self.io.read_exact(&mut length[1..]).await?;
+        let message = self.receive_body(u32::from_le_bytes(length)).await?;
+        if let Err(error) = self.check(&message) {
+            self.failed = true;
+            return Err(error);
+        }
+        Ok(Some(message))
+    }
+
     /// Wait for a subscription peer to disconnect. No further requests are
     /// legal on that connection. Unlike a framed receive, cancelling this
     /// single-byte read before completion leaves the session usable.
@@ -161,6 +180,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncSession<S> {
         self.usable()?;
         self.failed = true;
         let length = self.io.read_u32_le().await?;
+        self.receive_body(length).await
+    }
+
+    /// Read and decode a frame body whose length prefix was already read.
+    async fn receive_body<M: Message + Default>(&mut self, length: u32) -> io::Result<M> {
         if length == 0 || length > self.agreement.max_frame {
             return Err(invalid("received frame exceeds negotiated bounds"));
         }

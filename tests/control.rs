@@ -150,11 +150,11 @@ async fn watch_streams_ready_committed_selection_and_drain_without_idle_polling(
     assert!(!task.is_finished());
     service.mark_ready();
     assert_eq!(
-        client.changed().await.unwrap().change,
+        client.changed().await.unwrap().unwrap().change,
         LifecycleChange::Ready
     );
     service.selection_committed(5, "new".into()).unwrap();
-    let event = client.changed().await.unwrap();
+    let event = client.changed().await.unwrap().unwrap();
     assert_eq!(event.change, LifecycleChange::SelectionChanged);
     assert_eq!(event.selected_generation, Some(5));
     assert_eq!(event.selected_build, "new");
@@ -162,16 +162,191 @@ async fn watch_streams_ready_committed_selection_and_drain_without_idle_polling(
     assert!(service.selection_committed(3, "stale".into()).is_err());
     assert!(service.selection_committed(5, "different".into()).is_err());
     lifecycle.start_drain();
-    let event = client.changed().await.unwrap();
+    let event = client.changed().await.unwrap().unwrap();
     assert_eq!(event.change, LifecycleChange::Draining);
-    assert!(!event.ready);
-    service.mark_retiring();
-    assert_eq!(
-        client.changed().await.unwrap().change,
-        LifecycleChange::Retiring
-    );
-    drop(client);
+    assert!(!event.ready && !event.retiring);
+    // Admission never reopens, so the stream ends with the drain and the
+    // subscriber no longer holds the server's drain open.
     task.await.unwrap().unwrap();
+    assert!(client.changed().await.unwrap().is_none());
+    assert!(client.changed().await.unwrap().is_none());
+    assert!(client.snapshot().draining);
+}
+
+#[tokio::test]
+async fn retiring_names_the_drain_it_starts_and_ends_the_watch() {
+    use kunobi_daemon::control::WatchClient;
+    use wire::LifecycleChange;
+    let lifecycle = Arc::new(Lifecycle::default());
+    let service = Arc::new(ControlService::new(
+        Arc::clone(&lifecycle),
+        4,
+        "old".into(),
+        8,
+    ));
+    service.mark_ready();
+    let (client, server) = tokio::io::duplex(1024);
+    let serving = Arc::clone(&service);
+    let task = tokio::spawn(async move {
+        serving
+            .serve(
+                server,
+                &watch_offer(),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+    });
+    let mut client = WatchClient::connect(
+        client,
+        &watch_offer(),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(client.snapshot().ready);
+    service.mark_retiring();
+    assert!(!lifecycle.accepting_calls());
+    let event = client.changed().await.unwrap().unwrap();
+    assert_eq!(event.change, LifecycleChange::Retiring);
+    assert!(event.retiring && event.draining && !event.ready);
+    assert!(client.changed().await.unwrap().is_none());
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_watch_opened_while_draining_ends_after_its_snapshot() {
+    use kunobi_daemon::control::WatchClient;
+    let lifecycle = Arc::new(Lifecycle::default());
+    let service = Arc::new(ControlService::new(
+        Arc::clone(&lifecycle),
+        4,
+        "old".into(),
+        8,
+    ));
+    lifecycle.start_drain();
+    let (client, server) = tokio::io::duplex(1024);
+    let task = tokio::spawn(async move {
+        service
+            .serve(
+                server,
+                &watch_offer(),
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+    });
+    let mut client = WatchClient::connect(
+        client,
+        &watch_offer(),
+        Instant::now() + Duration::from_secs(1),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(client.snapshot().draining && !client.snapshot().retiring);
+    task.await.unwrap().unwrap();
+    assert!(client.changed().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_watch_that_ends_before_draining_is_an_error() {
+    use buffa::Message;
+    use kunobi_daemon::control::WatchClient;
+    for draining in [false, true] {
+        let (client, server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let mut session = wire::AsyncSession::accept(server, &watch_offer())
+                .await
+                .unwrap();
+            let request = session.receive().await.unwrap();
+            let event = wire::LifecycleEvent {
+                sequence: 1,
+                process_id: 123,
+                generation: 4,
+                build: "own".into(),
+                draining,
+                ..Default::default()
+            };
+            session
+                .send(&wire::Control {
+                    operation: operation::WATCH,
+                    request_id: request.request_id,
+                    generation: 4,
+                    payload: event.encode_to_vec(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        });
+        let mut client = WatchClient::connect(
+            client,
+            &watch_offer(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        task.await.unwrap();
+        let ended = client.changed().await;
+        if draining {
+            assert!(ended.unwrap().is_none());
+        } else {
+            assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+            assert!(client.changed().await.is_err(), "a failed WATCH resumed");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_watch_cut_inside_a_frame_is_an_error_even_after_draining() {
+    use buffa::Message;
+    use kunobi_daemon::control::WatchClient;
+    use tokio::io::AsyncWriteExt;
+    for cut in [1, 3, 4, 6] {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let task = tokio::spawn(async move {
+            let mut session = wire::AsyncSession::accept(&mut server, &watch_offer())
+                .await
+                .unwrap();
+            let request = session.receive().await.unwrap();
+            let event = wire::LifecycleEvent {
+                sequence: 1,
+                process_id: 123,
+                generation: 4,
+                build: "own".into(),
+                draining: true,
+                ..Default::default()
+            };
+            session
+                .send(&wire::Control {
+                    operation: operation::WATCH,
+                    request_id: request.request_id,
+                    generation: 4,
+                    payload: event.encode_to_vec(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            drop(session);
+            // A length prefix of 16 followed by part of its body.
+            let partial = [16, 0, 0, 0, 1, 2];
+            server.write_all(&partial[..cut]).await.unwrap();
+        });
+        let mut client = WatchClient::connect(
+            client,
+            &watch_offer(),
+            Instant::now() + Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        task.await.unwrap();
+        assert_eq!(
+            client.changed().await.unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof,
+            "cut after {cut} bytes"
+        );
+    }
 }
 
 #[tokio::test]
@@ -214,7 +389,7 @@ async fn late_watchers_get_current_state_and_slow_watchers_get_coalesced_updates
             .unwrap();
     }
     service.mark_retiring();
-    let event = client.changed().await.unwrap();
+    let event = client.changed().await.unwrap().unwrap();
     assert_eq!(event.selected_generation, Some(999));
     assert_eq!(event.selected_build, "999");
     assert!(event.retiring && event.draining && !event.ready);

@@ -90,7 +90,8 @@ impl ControlService {
     }
 
     /// Serve one authenticated connection under an absolute setup/control deadline.
-    /// WATCH continues beyond setup, with a five-second deadline per event write.
+    /// WATCH continues beyond setup, with a five-second deadline per event write,
+    /// until the peer disconnects or an event reports draining.
     ///
     /// No application operation is accepted here. The caller reserves control
     /// admission before invoking this method and drops the stream after an error.
