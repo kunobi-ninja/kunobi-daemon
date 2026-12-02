@@ -1161,6 +1161,10 @@ mod tests {
         assert_eq!(signal_state(std::process::id()), ProcessState::Alive);
         assert_eq!(signal_state(0), ProcessState::Unknown);
         assert_eq!(signal_state(u32::MAX), ProcessState::Unknown);
+        // The largest PID kill(2) can name as one process is still asked
+        // about; one more would turn negative and name a process group.
+        assert_eq!(signal_state(i32::MAX as u32), ProcessState::Exited);
+        assert_eq!(signal_state(i32::MAX as u32 + 1), ProcessState::Unknown);
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let pid = child.id();
         child.wait().unwrap();
@@ -1204,6 +1208,35 @@ mod tests {
             super::super::process_state(pid.unwrap()),
             super::super::ProcessState::Exited
         );
+    }
+
+    /// Run the ignored test `name` alone in a new process of this test
+    /// binary, and fail if it fails.
+    ///
+    /// SIGCHLD's action is process-wide. Changed while other tests run as
+    /// threads of one process, as `cargo test` runs them, it would have the
+    /// kernel reap their children before they wait for them.
+    fn in_own_process(name: &str) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("local::unix::tests::{name}"),
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{name} failed: {}\n{stdout}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // A filter that matches nothing also exits successfully.
+        assert!(stdout.contains("1 passed"), "{name} did not run:\n{stdout}");
     }
 
     /// SIGCHLD's action, read with sigaction(2).
@@ -1284,6 +1317,12 @@ mod tests {
 
     #[test]
     fn a_spawn_keeps_the_hosts_sigchld_handler_flags_and_mask() {
+        in_own_process("a_spawn_keeps_the_hosts_sigchld_handler_flags_and_mask_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: changes the process-wide SIGCHLD action"]
+    fn a_spawn_keeps_the_hosts_sigchld_handler_flags_and_mask_fixture() {
         let host = install_host_handler(0);
         let mut command = std::process::Command::new("true");
         let mut child = spawn_with_child_waiting(&mut command).unwrap();
@@ -1300,6 +1339,12 @@ mod tests {
 
     #[test]
     fn a_hosts_sigchld_handler_stays_installed_during_the_spawn() {
+        in_own_process("a_hosts_sigchld_handler_stays_installed_during_the_spawn_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: changes the process-wide SIGCHLD action"]
+    fn a_hosts_sigchld_handler_stays_installed_during_the_spawn_fixture() {
         let host = install_host_handler(0);
         let mut command = std::process::Command::new("true");
         let (mut child, during) = spawn_then(&mut command, |_| Ok(sigchld_action())).unwrap();
@@ -1312,6 +1357,12 @@ mod tests {
 
     #[test]
     fn an_ignoring_process_waits_for_its_spawn_and_reaps_it_afterwards() {
+        in_own_process("an_ignoring_process_waits_for_its_spawn_and_reaps_it_afterwards_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: changes the process-wide SIGCHLD action"]
+    fn an_ignoring_process_waits_for_its_spawn_and_reaps_it_afterwards_fixture() {
         auto_reap_children().unwrap();
         let mut command = std::process::Command::new("true");
         let (child, during) = spawn_then(&mut command, |child| {
@@ -1327,6 +1378,14 @@ mod tests {
 
     #[test]
     fn a_process_with_nocldwait_waits_for_its_spawn_and_gets_its_action_back() {
+        in_own_process(
+            "a_process_with_nocldwait_waits_for_its_spawn_and_gets_its_action_back_fixture",
+        );
+    }
+
+    #[test]
+    #[ignore = "child fixture: changes the process-wide SIGCHLD action"]
+    fn a_process_with_nocldwait_waits_for_its_spawn_and_gets_its_action_back_fixture() {
         let host = install_host_handler(libc::SA_NOCLDWAIT);
         let mut command = std::process::Command::new("true");
         let (child, during) = spawn_then(&mut command, |child| {
@@ -1354,6 +1413,12 @@ mod tests {
 
     #[test]
     fn restoring_child_waiting_clears_an_ignored_sigchld() {
+        in_own_process("restoring_child_waiting_clears_an_ignored_sigchld_fixture");
+    }
+
+    #[test]
+    #[ignore = "child fixture: changes the process-wide SIGCHLD action"]
+    fn restoring_child_waiting_clears_an_ignored_sigchld_fixture() {
         auto_reap_children().unwrap();
         assert_eq!(sigchld_action().sa_sigaction, libc::SIG_IGN);
         restore_child_waiting().unwrap();
