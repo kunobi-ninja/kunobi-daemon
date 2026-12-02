@@ -176,6 +176,49 @@ fn operation_support_is_not_inferred_from_decodability() {
     server.join().unwrap();
 }
 
+/// Every handoff operation rides on the one HANDOFF capability: a session that
+/// negotiated it carries each of them, and one that did not carries none.
+#[test]
+fn the_handoff_capability_carries_every_handoff_operation() {
+    let handoff = [o::PREPARE, o::PAUSED, o::READY, o::COMMIT, o::ABORT];
+    let mut hello = offer();
+    hello.supported |= c::HANDOFF;
+    let (client, server) = sockets();
+    let server_hello = hello.clone();
+    let server = std::thread::spawn(move || {
+        let mut session = Session::accept(server, &server_hello).unwrap();
+        for operation in handoff {
+            assert_eq!(session.receive().unwrap().operation, operation);
+        }
+    });
+    let mut session = Session::connect(client, &hello).unwrap();
+    for operation in handoff {
+        session
+            .send(&Control {
+                operation,
+                ..health()
+            })
+            .unwrap();
+    }
+    server.join().unwrap();
+
+    let (client, server) = sockets();
+    let server = std::thread::spawn(move || Session::accept(server, &offer()).map(drop));
+    let mut session = Session::connect(client, &hello).unwrap();
+    for operation in handoff {
+        assert!(
+            session
+                .send(&Control {
+                    operation,
+                    ..health()
+                })
+                .is_err(),
+            "operation {operation} sent without HANDOFF"
+        );
+    }
+    server.join().unwrap().unwrap();
+}
+
 #[rustfmt::skip]
 #[allow(clippy::all, dead_code)]
 mod future { include!("fixtures/future.rs"); }
@@ -391,6 +434,78 @@ async fn cancelling_a_partial_async_read_prevents_stream_reuse() {
     assert!(server.send(&health()).await.is_err());
 }
 
+#[cfg(feature = "wire-async")]
+#[tokio::test]
+async fn an_async_session_sends_and_accepts_only_negotiated_operations() {
+    use wire::AsyncSession;
+    let drain = Control {
+        operation: o::DRAIN,
+        ..health()
+    };
+    let (client, server) = sockets();
+    client.set_nonblocking(true).unwrap();
+    let client = tokio::net::TcpStream::from_std(client).unwrap();
+    let unsent = drain.clone();
+    let server = tokio::task::spawn_blocking(move || {
+        let mut raw = server.try_clone().unwrap();
+        let mut session = Session::accept(server, &offer()).unwrap();
+        assert_eq!(session.receive().unwrap(), health());
+        // The codec would refuse to send this; write the frame directly.
+        raw.write_all(&frame(&unsent)).unwrap();
+        session
+    });
+    let hello = Hello::new(
+        &kunobi_daemon::ServiceIdentity::new([1; 16], "fixture", "stable", "default").unwrap(),
+        c::HEALTH,
+        c::HEALTH,
+    );
+    let mut session = AsyncSession::connect(client, &hello).await.unwrap();
+    assert!(session.send(&drain).await.is_err(), "sent DRAIN");
+    session.send(&health()).await.unwrap();
+    let _server = server.await.unwrap();
+    assert!(session.receive().await.is_err(), "accepted DRAIN");
+}
+
+#[cfg(feature = "wire-async")]
+#[tokio::test]
+async fn an_async_session_reads_a_frame_at_its_bound_and_refuses_one_past_it() {
+    use wire::{AsyncSession, MAX_FRAME};
+    /// A HEALTH request whose encoding is exactly `length` bytes.
+    fn sized(length: u32) -> Control {
+        let mut control = Control {
+            payload: vec![0; length as usize - 16],
+            ..health()
+        };
+        while control.encoded_len() < length {
+            control.payload.push(0);
+        }
+        assert_eq!(control.encoded_len(), length);
+        control
+    }
+    let (client, server) = sockets();
+    client.set_nonblocking(true).unwrap();
+    let client = tokio::net::TcpStream::from_std(client).unwrap();
+    let (close, closed) = std::sync::mpsc::channel::<()>();
+    let server = tokio::task::spawn_blocking(move || {
+        let mut raw = server.try_clone().unwrap();
+        let mut session = Session::accept(server, &offer()).unwrap();
+        session.send(&sized(MAX_FRAME)).unwrap();
+        // Only the header of an oversized frame, and the connection stays
+        // open: a reader that waits for its body never returns.
+        raw.write_all(&(MAX_FRAME + 1).to_le_bytes()).unwrap();
+        let _ = closed.recv();
+    });
+    let mut session = AsyncSession::connect(client, &offer()).await.unwrap();
+    assert_eq!(session.agreement().max_frame, MAX_FRAME);
+    assert_eq!(session.receive().await.unwrap(), sized(MAX_FRAME));
+    let oversized = tokio::time::timeout(Duration::from_secs(5), session.receive())
+        .await
+        .expect("waited for the body of an oversized frame");
+    assert_eq!(oversized.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    drop(close);
+    server.await.unwrap();
+}
+
 #[test]
 fn first_binary_version_keeps_its_golden_health_frame() {
     let golden = vec![4, 0, 0, 0, 8, 1, 16, 42];
@@ -542,7 +657,7 @@ fn refusal(reason: Refusal) -> Hello {
     }
 }
 
-fn frame(message: &Hello) -> Vec<u8> {
+fn frame<M: Message>(message: &M) -> Vec<u8> {
     let mut io = Memory::default();
     Framed::new(&mut io, 1024).unwrap().send(message).unwrap();
     io.output
@@ -1108,6 +1223,43 @@ mod properties {
         })
     }
 
+    /// A frame whose header is the limit or one either side of it, followed by
+    /// the whole body it advertises.
+    fn edge_frame(limit: u32) -> impl Strategy<Value = Vec<u8>> {
+        (limit - 1..=limit + 1)
+            .prop_map(|length| [length.to_le_bytes().to_vec(), vec![0; length as usize]].concat())
+    }
+
+    /// One way a reply fails to answer the request it is checked against.
+    #[derive(Clone, Copy, Debug)]
+    enum Mismatch {
+        /// The reply is not a lifecycle message.
+        Kind(i32),
+        /// The reply carries a different operation from the request.
+        Operation(u32),
+        /// Both carry the same operation, but it is neither HEALTH nor DRAIN.
+        Unanswerable(u32),
+        /// The reply carries a token.
+        Token,
+        /// The reply carries an offset.
+        Offset(u64),
+    }
+
+    fn mismatch() -> impl Strategy<Value = Mismatch> {
+        prop_oneof![
+            prop_oneof![Just(1), any::<i32>()]
+                .prop_filter("lifecycle", |kind| *kind != 0)
+                .prop_map(Mismatch::Kind),
+            prop_oneof![Just(o::HEALTH), Just(o::DRAIN), any::<u32>()]
+                .prop_map(Mismatch::Operation),
+            prop_oneof![Just(0), o::PREPARE..=o::WATCH, any::<u32>()]
+                .prop_filter("health or drain", |op| !matches!(*op, o::HEALTH | o::DRAIN))
+                .prop_map(Mismatch::Unanswerable),
+            Just(Mismatch::Token),
+            number().prop_map(Mismatch::Offset),
+        ]
+    }
+
     /// Receive once from `input`. Whatever the bytes, the reader consumes at
     /// most the one frame the header advertises, and nothing when the header
     /// is out of bounds. A failure poisons the codec for both directions.
@@ -1182,6 +1334,57 @@ mod properties {
             receive_is_bounded::<Control>(&input, limit, fragment)?;
             receive_is_bounded::<Hello>(&input, limit, fragment)?;
             receive_is_bounded::<Health>(&input, limit, fragment)?;
+        }
+
+        #[test]
+        fn a_header_at_the_limit_is_read_and_one_past_it_is_not(
+            (limit, input) in limit().prop_flat_map(|limit| (Just(limit), edge_frame(limit))),
+            fragment in any::<bool>(),
+        ) {
+            receive_is_bounded::<Control>(&input, limit, fragment)?;
+        }
+
+        #[test]
+        fn only_a_lifecycle_health_or_drain_request_gets_a_health_reply(
+            observed in observation(),
+            kind in prop_oneof![Just(0), Just(1), any::<i32>()],
+            operation in prop_oneof![Just(o::HEALTH), Just(o::DRAIN), any::<u32>()],
+        ) {
+            let request = Control { kind: EnumValue::from(kind), operation, ..health() };
+            let answerable = kind == 0 && matches!(operation, o::HEALTH | o::DRAIN);
+            prop_assert_eq!(observed.response(&request).is_ok(), answerable);
+        }
+
+        #[test]
+        fn a_coherent_health_reply_to_another_request_is_refused(
+            mut observed in observation(),
+            operation in prop_oneof![Just(o::HEALTH), Just(o::DRAIN)],
+            mismatch in mismatch(),
+        ) {
+            observed.process_id = observed.process_id.max(1);
+            observed.draining |= operation == o::DRAIN;
+            observed.ready &= !observed.draining;
+            let mut request = Control { operation, ..health() };
+            let mut reply = observed.response(&request).unwrap();
+            prop_assert_eq!(Health::from_response(&reply, &request).unwrap(), observed.clone());
+            match mismatch {
+                Mismatch::Kind(kind) => reply.kind = EnumValue::from(kind),
+                Mismatch::Operation(other) => {
+                    prop_assume!(other != operation);
+                    reply.operation = other;
+                }
+                Mismatch::Unanswerable(other) => {
+                    request.operation = other;
+                    reply.operation = other;
+                }
+                Mismatch::Token => reply.token = b"token".to_vec(),
+                Mismatch::Offset(offset) => reply.offset = Some(offset),
+            }
+            prop_assert!(
+                Health::from_response(&reply, &request).is_err(),
+                "accepted {:?}",
+                mismatch
+            );
         }
 
         #[test]
