@@ -439,8 +439,14 @@ impl Channel {
         self.shared.lock().version
     }
 
-    fn is_ready(&self) -> bool {
-        self.shared.lock().tracker.state == State::Ready
+    /// Whether the channel has nothing more to wait for: the daemon said it
+    /// was ready, or the channel failed.
+    fn answered(&self, silence: Duration) -> bool {
+        let now = self.shared.opened.elapsed();
+        !matches!(
+            self.shared.lock().tracker.decide(now, silence),
+            Decision::Wait(_)
+        )
     }
 
     /// Why waiting is over, if it is and not because the daemon is ready.
@@ -570,15 +576,20 @@ impl Notifier {
 /// - Before the daemon says it is ready, the wait between rounds lasts until
 ///   the channel has news (a message, or its end) or the silence bound
 ///   passes, instead of a poll interval.
-/// - After `ready`, the wrapped evidence's own wait paces the rounds.
+/// - After `ready`, or once the channel has failed, the wrapped evidence's own
+///   wait paces the rounds.
 /// - A probe still decides. When one does not prove the daemon and the
 ///   channel has died, turned malformed or stayed silent past the bound, the
-///   probe fails with [`SignaledError::NotReady`], which ends the wait at once
-///   instead of at the budget.
+///   probe reads the selection again. If the selection does not name the
+///   daemon, the probe fails with [`SignaledError::NotReady`], which ends the
+///   wait at once instead of at the budget.
 ///
 /// A fresh proof wins over a dead channel: when another instance won the
 /// endpoint and the daemon this launcher started exited, a probe that reaches
-/// the winner still reports it current.
+/// the winner still reports it current. A committed selection wins too: the
+/// probe then reports no proof instead of failing, so the wait ends in
+/// [`Selection::Committed`](crate::selection::Selection::Committed) at the
+/// proof budget and the selected daemon is not treated as failed.
 ///
 /// The selection's commit budget still bounds the total wait. With a channel
 /// it can be generous; the silence bound catches a daemon that stopped
@@ -616,8 +627,8 @@ impl<E> Signaled<E> {
 pub enum SignaledError<E> {
     /// The wrapped evidence failed.
     Evidence(E),
-    /// No fresh probe proved the daemon, and its channel says it will not
-    /// become ready.
+    /// No fresh probe proved the daemon, the selection does not name it, and
+    /// its channel says it will not become ready.
     NotReady(NotReady),
 }
 
@@ -657,10 +668,14 @@ impl<E: Evidence> Evidence for Signaled<E> {
         if proof.is_some() {
             return Ok(proof);
         }
-        match self.channel.failure(self.silence) {
-            Some(reason) => Err(SignaledError::NotReady(reason)),
-            None => Ok(None),
+        let Some(reason) = self.channel.failure(self.silence) else {
+            return Ok(None);
+        };
+        // The selection may have named the daemon while the probe ran.
+        if self.evidence.committed().map_err(SignaledError::Evidence)? {
+            return Ok(None);
         }
+        Err(SignaledError::NotReady(reason))
     }
 
     fn wait(&mut self, until: Instant) {
@@ -669,7 +684,7 @@ impl<E: Evidence> Evidence for Signaled<E> {
         if self.channel.version() != self.seen {
             return;
         }
-        if self.channel.is_ready() {
+        if self.channel.answered(self.silence) {
             self.evidence.wait(until);
         } else {
             self.channel.wait_for_news(self.seen, until, self.silence);
@@ -704,17 +719,25 @@ where
         if proof.is_some() {
             return Ok(proof);
         }
-        match self.channel.failure(self.silence) {
-            Some(reason) => Err(SignaledError::NotReady(reason)),
-            None => Ok(None),
+        let Some(reason) = self.channel.failure(self.silence) else {
+            return Ok(None);
+        };
+        if self
+            .evidence
+            .committed()
+            .await
+            .map_err(SignaledError::Evidence)?
+        {
+            return Ok(None);
         }
+        Err(SignaledError::NotReady(reason))
     }
 
     async fn wait(&mut self, until: tokio::time::Instant) {
         if self.channel.version() != self.seen {
             return;
         }
-        if self.channel.is_ready() {
+        if self.channel.answered(self.silence) {
             self.evidence.wait(until).await;
         } else {
             self.channel
@@ -1559,6 +1582,66 @@ mod tests {
         );
     }
 
+    /// A channel whose daemon exited before saying it was ready.
+    fn dead() -> Channel {
+        let (mut channel, daemon) = open();
+        drop(daemon);
+        assert_eq!(channel.wait(LONG), Err(NotReady::Died));
+        channel
+    }
+
+    /// A daemon the selection names, from the start or from the first probe
+    /// on, that never answers a probe.
+    struct CommittedUnproven {
+        committed: bool,
+        waits: usize,
+    }
+
+    impl Evidence for CommittedUnproven {
+        type Proof = ();
+        type Error = ();
+        fn committed(&mut self) -> Result<bool, ()> {
+            Ok(self.committed)
+        }
+        fn probe(&mut self, _: Instant) -> Result<Option<()>, ()> {
+            self.committed = true;
+            Ok(None)
+        }
+        fn wait(&mut self, until: Instant) {
+            self.waits += 1;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "The fixture paces rounds like the default wait, and counts them."
+            )]
+            std::thread::sleep(ms(10).min(until.saturating_duration_since(Instant::now())));
+        }
+    }
+
+    #[test]
+    fn a_committed_selection_wins_over_a_dead_channel() {
+        // The record is authoritative: reporting the dead channel as an error
+        // made the caller treat the selected daemon as failed.
+        let budget = Budget {
+            commit: LONG,
+            proof: ms(50),
+        };
+        for committed in [true, false] {
+            let evidence = CommittedUnproven {
+                committed,
+                waits: 0,
+            };
+            let mut signaled = Signaled::new(evidence, dead(), LONG);
+            assert_eq!(
+                await_selection(budget, &mut signaled),
+                Ok(Selection::Committed),
+                "committed before the first probe: {committed}"
+            );
+            // A dead channel has no news to wake on, so the evidence paces
+            // the proof window instead of a busy loop.
+            assert!(signaled.into_parts().0.waits > 0);
+        }
+    }
+
     #[cfg(feature = "async")]
     mod asynchronous {
         use super::*;
@@ -1738,6 +1821,52 @@ mod tests {
                 await_selection_async(SELECTION, &mut signaled).await,
                 Err(SignaledError::NotReady(NotReady::Died))
             );
+        }
+
+        struct AsyncCommittedUnproven {
+            committed: bool,
+            waits: usize,
+        }
+
+        impl AsyncEvidence for AsyncCommittedUnproven {
+            type Proof = ();
+            type Error = ();
+            async fn committed(&mut self) -> Result<bool, ()> {
+                Ok(self.committed)
+            }
+            async fn probe(&mut self) -> Result<Option<()>, ()> {
+                self.committed = true;
+                Ok(None)
+            }
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "The fixture paces rounds like the default wait, and counts them."
+            )]
+            async fn wait(&mut self, until: tokio::time::Instant) {
+                self.waits += 1;
+                tokio::time::sleep_until((tokio::time::Instant::now() + ms(10)).min(until)).await;
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_committed_selection_wins_over_a_dead_channel() {
+            let budget = Budget {
+                commit: LONG,
+                proof: ms(50),
+            };
+            for committed in [true, false] {
+                let evidence = AsyncCommittedUnproven {
+                    committed,
+                    waits: 0,
+                };
+                let mut signaled = Signaled::new(evidence, dead(), LONG);
+                assert_eq!(
+                    await_selection_async(budget, &mut signaled).await,
+                    Ok(Selection::Committed),
+                    "committed before the first probe: {committed}"
+                );
+                assert!(signaled.into_parts().0.waits > 0);
+            }
         }
 
         #[tokio::test]

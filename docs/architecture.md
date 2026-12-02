@@ -125,8 +125,9 @@ dropped before selection; take the channel before converting. A dropped
 
 `readiness::channel::Signaled` is one: before the daemon says it
 is ready, a round starts on the channel's news. A dead or silent channel ends
-the wait only when that round's probe also fails, so a probe that reaches
-another instance still reports it current.
+the wait only when that round's probe also fails and the record does not name
+the candidate, so a probe that reaches another instance still reports it
+current, and a committed candidate is still reported `Committed`.
 
 `Lifecycle` owns one irreversible admission gate. Acquire a request guard at the
 application's operation boundary and keep it until the reply has been delivered or
