@@ -98,6 +98,65 @@ async fn stalled_handshake_is_bounded_without_starting_drain() {
     assert!(lifecycle.accepting_calls());
 }
 
+#[test]
+fn a_handoff_token_or_offset_alone_makes_a_request_invalid() {
+    let lifecycle = Arc::new(Lifecycle::default());
+    let service = ControlService::new(Arc::clone(&lifecycle), 5, "test".into(), 0);
+    let mut with_token = request(operation::DRAIN);
+    with_token.token = vec![1];
+    let mut with_offset = request(operation::DRAIN);
+    with_offset.offset = Some(0);
+    for invalid in [with_token, with_offset] {
+        let error = service.handle(&invalid).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+    assert!(lifecycle.accepting_calls());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_peer_without_typed_health_gets_no_reply_and_cannot_drain() {
+    let lifecycle = Arc::new(Lifecycle::default());
+    let service = Arc::new(ControlService::new(
+        Arc::clone(&lifecycle),
+        0,
+        "test".into(),
+        0,
+    ));
+    let id = ServiceIdentity::new([0x51; 16], "test-service", "test", "one").unwrap();
+    let server = wire::Hello::new(
+        &id,
+        capability::HEALTH | capability::HEALTH_DETAILS | capability::DRAIN,
+        capability::HEALTH,
+    );
+    let client = wire::Hello::new(
+        &id,
+        capability::HEALTH | capability::DRAIN,
+        capability::HEALTH,
+    );
+    let (client_stream, server_stream) = tokio::io::duplex(1024);
+    let task = tokio::spawn(async move {
+        service
+            .serve(
+                server_stream,
+                &server,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+    });
+    let mut session = wire::AsyncSession::connect(client_stream, &client)
+        .await
+        .unwrap();
+    assert_eq!(
+        session.agreement().capabilities,
+        capability::HEALTH | capability::DRAIN
+    );
+    session.send(&request(operation::DRAIN)).await.unwrap();
+    let error = task.await.unwrap().unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(session.receive().await.is_err());
+    assert!(lifecycle.accepting_calls());
+}
+
 fn watch_offer() -> wire::Hello {
     let mut offer = offer();
     offer.supported |= capability::WATCH | capability::APPLICATION;
