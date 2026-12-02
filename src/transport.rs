@@ -628,6 +628,49 @@ mod tests {
         assert_eq!(slot.try_pause(), Some(16));
     }
 
+    /// Each state that stops client writes refuses a pause on its own: a
+    /// second pause, a half-closed request stream, and a failed window.
+    #[test]
+    fn a_paused_ended_or_failed_writer_cannot_be_paused() {
+        let slot = WriterSlot::new(CountingSink::default());
+        assert_eq!(slot.try_pause(), Some(0));
+        assert_eq!(slot.try_pause(), None, "paused twice");
+
+        let slot = WriterSlot::new(CountingSink::default());
+        slot.shutdown().unwrap();
+        assert_eq!(slot.try_pause(), None, "paused after the requests ended");
+
+        let (attempted_tx, attempted_rx) = mpsc::channel();
+        let slot = Arc::new(WriterSlot::new(SharedSink {
+            data: Arc::new(Mutex::new(Vec::new())),
+            fail: true,
+            attempted: Some(attempted_tx),
+        }));
+        let writer = {
+            let slot = Arc::clone(&slot);
+            std::thread::spawn(move || slot.write_or_wait_for_replacement(b"lost\n"))
+        };
+        attempted_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("writer never attempted the window");
+        // The writer holds the lock from the attempt until it waits for a
+        // replacement, so taking it here means the failure is recorded.
+        drop(slot.state.lock().unwrap());
+        assert_eq!(slot.try_pause(), None, "paused after a failed window");
+        slot.close().unwrap();
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn split_io_flushes_its_write_half() {
+        let mut split = SplitIo {
+            read: io::empty(),
+            write: CountingSink::default(),
+        };
+        split.flush().unwrap();
+        assert_eq!(split.write.flushes, 1);
+    }
+
     #[test]
     fn writer_slot_shutdown_reaches_the_current_writer() {
         let shutdowns = Arc::new(AtomicUsize::new(0));

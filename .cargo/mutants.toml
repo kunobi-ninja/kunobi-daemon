@@ -86,4 +86,8 @@ exclude_re = [
     # Compiles only on Windows, where `Target` has no `Default` and the
     # mutant does not build. Linux runs cannot execute it.
     '^src/launch\.rs:.*\bDaemonCommand::spawn::target\b',
+    # `negotiate` validates both offers first, so a capability both peers
+    # require is one both support and is in the intersection. `^` differs from
+    # `|` only on those bits, which `& !capabilities` then clears.
+    '^src/wire\.rs:.*replace \| with \^ in Terms::agree',
 ]
