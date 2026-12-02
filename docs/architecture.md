@@ -42,7 +42,8 @@ drain. Rejections are recorded when the lifecycle has observations attached.
 
 `client::health` and `client::drain` check the same-user peer, an optional expected
 PID, and the PID in the reply before accepting it. Credential-query failures,
-policy rejections and protocol failures are distinct errors. Only unavailable
+policy rejections and protocol failures are distinct errors. A peer that does
+not answer by the deadline is `Late`, not a protocol failure. Only unavailable
 endpoints are transient; a malformed endpoint or denied connection fails at once.
 `local::is_transient` holds the list of retryable I/O failures, and connection
 setup classifies through it.
@@ -295,7 +296,12 @@ drain open.
 on that flow. Before trusting a reply they require the
 peer to run as this user, to be the expected process when the caller passes
 one, and the reply's `Health::process_id` to name that same process, all
-before one deadline. Their `RequestError::is_transient` is true only when nothing
+before one deadline. They send the request only when the session negotiated
+the operation's capability and `HEALTH_DETAILS`, which the offer may leave
+optional; otherwise they return `RequestError::NotNegotiated`. A DRAIN reply
+must report draining. A transport timeout once the deadline has passed is
+`Late`; it is not transient, because a hung peer may already have received a
+DRAIN. Their `RequestError::is_transient` is true only when nothing
 accepted the connection yet; any other failure after an advertised binary
 endpoint is final for that attempt and never falls back to a legacy protocol.
 

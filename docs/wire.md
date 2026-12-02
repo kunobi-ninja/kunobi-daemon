@@ -57,7 +57,13 @@ only advertise HEALTH retain their original consumer-defined reply format.
 `Health` carries process ID, generation, build, revision, readiness, drain state
 and active request count. Validate it against the kernel peer PID as well as the
 request identity. DRAIN acknowledges closed admission immediately; active work
-can continue after that acknowledgement.
+can continue after that acknowledgement. `Health::from_response` rejects a DRAIN
+reply that does not report draining.
+
+The blocking `client::health` and `client::drain` decode only the typed payload.
+They check the negotiated capabilities before sending: without `HEALTH_DETAILS`,
+or without the operation's own bit, they send nothing and return
+`RequestError::NotNegotiated`.
 
 ## Keep old clients working
 

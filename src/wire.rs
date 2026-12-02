@@ -65,6 +65,8 @@ impl Health {
     }
 
     /// Decode a correlated reply. The caller must compare process/build policy.
+    /// A DRAIN acknowledgement must report draining: admission is closed
+    /// before the server replies.
     pub fn from_response(reply: &Control, request: &Control) -> io::Result<Self> {
         if reply.kind != MessageKind::Lifecycle
             || !matches!(request.operation, operation::HEALTH | operation::DRAIN)
@@ -79,6 +81,7 @@ impl Health {
         if health.process_id == 0
             || health.generation != reply.generation
             || (health.ready && health.draining)
+            || (request.operation == operation::DRAIN && !health.draining)
         {
             return Err(invalid("invalid health observation"));
         }
