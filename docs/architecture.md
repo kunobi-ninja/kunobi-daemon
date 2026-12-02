@@ -413,6 +413,9 @@ after the record is visible. It wraps `NotDurable`, keeps the failure's kind,
 and `record_published` is true for it; every earlier error leaves the old record
 in place. `replace_if` and `remove_if` read the record and decide under
 the slot lock, and `read` refuses anything but a regular file within the limit.
+`repair` and `remove_if_matches` open the record the same way, without
+following a symlink or waiting on a FIFO; anything that is not a regular file
+does not match, so `repair` replaces it and `remove_if_matches` leaves it.
 On Windows no rename replaces a name atomically for an open running at the same
 time: the open can be refused, or find the name missing while a slow rename is
 in progress. The slot's reads retry a refused open and wait, briefly, while a
@@ -517,7 +520,9 @@ was cancelled. Production adapters also validate their executable and build poli
 A later client exec still belongs to Cursor, `rustc` or the MCP host; the daemon
 cannot hold a pre-spawned shim on those stdio pipes. After `Commit`,
 `replacement::run` prefaults `Driver::warmup_paths()` into the file cache and
-ignores I/O errors so publication stays authoritative. Call
+ignores I/O errors so publication stays authoritative. Only regular files are
+read; a FIFO or device path is refused without waiting, so it cannot hold the
+replacement between `Commit` and `Retire`. Call
 `warm_executable` on daemon start for the same sibling path. Use `warm_spawn`
 only with an argv that exits before discovery (`--warmup` in the consumer).
 Its caller waits at most `SPAWN_BUDGET`, but the child is not killed then:

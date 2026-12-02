@@ -224,15 +224,23 @@ fn open_record(open: &OpenOptions, path: &Path) -> io::Result<File> {
     open.open(path)
 }
 
-/// Read a record that must be a regular file no longer than `limit` bytes.
-/// Missing is `None`.
+/// What [`open_regular`] found at a record's path.
+enum Opened {
+    /// Nothing is there.
+    Missing,
+    /// Something other than a regular file is there, a symlink included.
+    NotRegular,
+    /// A regular file, open for reading.
+    Regular(File),
+}
+
+/// Open a record that must be a regular file.
 ///
 /// The record is opened first and checked through that handle, so what is
 /// read is the version that was opened. A symlink is not followed (Unix
 /// `O_NOFOLLOW`, Windows `FILE_FLAG_OPEN_REPARSE_POINT`), and on Unix the open
 /// does not wait for a writer if the record is a FIFO.
-fn read_regular(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
-    let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "record is not a regular file");
+fn open_regular(path: &Path) -> io::Result<Opened> {
     let mut open = OpenOptions::new();
     open.read(true);
     #[cfg(unix)]
@@ -250,15 +258,31 @@ fn read_regular(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     }
     let file = match open_record(&open, path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Opened::Missing),
         // O_NOFOLLOW reports a symlink as ELOOP.
         #[cfg(unix)]
-        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Err(not_regular()),
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => return Ok(Opened::NotRegular),
         Err(error) => return Err(error),
     };
     if !file.metadata()?.is_file() {
-        return Err(not_regular());
+        return Ok(Opened::NotRegular);
     }
+    Ok(Opened::Regular(file))
+}
+
+/// Read a record that must be a regular file no longer than `limit` bytes.
+/// Missing is `None`; anything [`open_regular`] refuses is `InvalidData`.
+fn read_regular(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
+    let file = match open_regular(path)? {
+        Opened::Missing => return Ok(None),
+        Opened::NotRegular => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "record is not a regular file",
+            ));
+        }
+        Opened::Regular(file) => file,
+    };
     let mut contents = Vec::new();
     file.take(limit.saturating_add(1))
         .read_to_end(&mut contents)?;
@@ -367,6 +391,10 @@ impl RecordSlot {
 
     /// Restore an owned record only if its contents differ. The caller must
     /// still be authorized to advertise this endpoint; a lock does not elect it.
+    ///
+    /// Anything at the path that is not a regular file, such as a symlink or
+    /// a FIFO, differs and is replaced; a symlink's target is neither read
+    /// nor changed.
     pub fn repair(&self, contents: &[u8]) -> io::Result<bool> {
         let _lock = self.lock()?;
         if self.matches(contents)? {
@@ -395,7 +423,8 @@ impl RecordSlot {
     }
 
     /// Remove only the exact record still belonging to this owner. A successor's
-    /// publication cannot race between the comparison and unlink.
+    /// publication cannot race between the comparison and unlink. Anything at
+    /// the path that is not a regular file does not match and is left alone.
     pub fn remove_if_matches(&self, contents: &[u8]) -> io::Result<bool> {
         let _lock = self.lock()?;
         if !self.matches(contents)? {
@@ -433,11 +462,13 @@ impl RecordSlot {
         read_regular(&self.0, self.1.read_limit)
     }
 
+    /// Whether the record is a regular file holding exactly `contents`,
+    /// opened as [`open_regular`] opens it. A missing record, or one that is
+    /// not a regular file, does not match. At most one byte more than
+    /// `contents` is read.
     fn matches(&self, contents: &[u8]) -> io::Result<bool> {
-        let file = match open_record(OpenOptions::new().read(true), &self.0) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error),
+        let Opened::Regular(file) = open_regular(&self.0)? else {
+            return Ok(false);
         };
         let mut current = Vec::new();
         file.take(contents.len().saturating_add(1) as u64)

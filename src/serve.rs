@@ -152,8 +152,8 @@ impl std::error::Error for ServeError {
 impl<L, P> Serve<L, P> {
     /// Give running handlers this long to finish after draining starts.
     /// The default is five seconds. Remaining handlers are then aborted.
-    /// A budget too long to represent, such as [`Duration::MAX`], never
-    /// aborts them.
+    /// A budget longer than 30 years, such as [`Duration::MAX`], is cut to
+    /// 30 years, so in practice it never aborts them.
     pub fn drain_budget(mut self, budget: Duration) -> Self {
         self.drain_budget = budget;
         self
@@ -251,20 +251,16 @@ async fn descriptor_backoff() {
 }
 
 /// Give running handlers until `budget` expires, abort the rest, and count the
-/// handlers that were cancelled. A budget past the clock's range never expires.
+/// handlers that were cancelled. A budget longer than 30 years is cut to 30
+/// years, which no drain reaches.
 async fn finish(handlers: &mut JoinSet<()>, budget: Duration) -> u64 {
-    let deadline = tokio::time::Instant::now().checked_add(budget);
+    let deadline = crate::backoff::deadline(tokio::time::Instant::now(), budget);
     while !handlers.is_empty() {
-        let next = handlers.join_next();
-        match deadline {
-            Some(deadline) => {
-                if tokio::time::timeout_at(deadline, next).await.is_err() {
-                    break;
-                }
-            }
-            None => {
-                next.await;
-            }
+        if tokio::time::timeout_at(deadline, handlers.join_next())
+            .await
+            .is_err()
+        {
+            break;
         }
     }
     handlers.abort_all();

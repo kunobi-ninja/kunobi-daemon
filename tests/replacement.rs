@@ -420,67 +420,156 @@ async fn async_warming_occurs_once_after_commit_and_never_for_unchanged_selectio
     }
 }
 
-#[cfg(all(feature = "async", feature = "local", unix))]
-#[tokio::test(flavor = "current_thread")]
-async fn warming_opens_its_paths_without_blocking_the_async_worker() {
-    use std::os::unix::fs::OpenOptionsExt;
-    struct Warming(std::path::PathBuf);
-    impl replacement::AsyncDriver for Warming {
-        type Error = Infallible;
-        async fn perform(
-            &mut self,
-            _: Step,
-            _: Option<tokio::time::Instant>,
-        ) -> Result<Progress, Infallible> {
-            Ok(Progress::Done)
-        }
-        fn warmup_paths(&self) -> Vec<std::path::PathBuf> {
-            vec![self.0.clone()]
-        }
-    }
+/// Warmup runs after Commit and before Retire. A FIFO among its paths, with
+/// no writer, must not hold the replacement there.
+#[cfg(unix)]
+#[test]
+fn a_fifo_warmup_path_does_not_stall_retirement() {
     let dir = tempfile::tempdir().unwrap();
     let fifo = dir.path().join("warming-fifo");
-    assert!(
-        std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let (scheduled, schedule) = std::sync::mpsc::channel();
-    let writer_path = fifo.clone();
-    // Opening a FIFO for read blocks until a writer connects. The writer waits
-    // for another async future to run first, with a watchdog to fail rather
-    // than hang if warming blocks the runtime or is accidentally removed.
-    let writer = std::thread::spawn(move || {
-        let runtime_progressed = schedule.recv_timeout(Duration::from_secs(2)).is_ok();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if let Ok(_writer) = std::fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&writer_path)
-            {
-                return (runtime_progressed, true);
-            }
-            if Instant::now() >= deadline {
-                return (runtime_progressed, false);
-            }
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "Bounded watchdog for the FIFO test's native writer."
-            )]
-            std::thread::sleep(Duration::from_millis(1));
-        }
-    });
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
     let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
         .unwrap()
         .unwrap();
-    let mut driver = Warming(fifo);
-    let (outcome, ()) = tokio::join!(biased;
-        replacement::run_async(&lock, Mode::Exclusive, budgets(), &mut driver),
-        async { let _ = scheduled.send(()); },
-    );
-    assert_eq!(outcome.unwrap(), Outcome::Complete);
-    assert_eq!(writer.join().unwrap(), (true, true));
+    let (report, finished) = std::sync::mpsc::channel();
+    // On a thread, so warming that waits for a writer fails the test instead
+    // of hanging it.
+    std::thread::spawn(move || {
+        let mut driver = Recorder {
+            steps: vec![],
+            fail: None,
+            pending: None,
+            warmup: vec![fifo.clone()],
+        };
+        let outcome = replacement::run(&lock, Mode::Overlap, budgets(), &mut driver).unwrap();
+        let _ = report.send(("run", outcome, driver.steps));
+        #[cfg(feature = "async")]
+        {
+            let mut driver = AsyncRecorder::new(vec![fifo]);
+            let outcome = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(replacement::run_async(
+                    &lock,
+                    Mode::Overlap,
+                    budgets(),
+                    &mut driver,
+                ))
+                .unwrap();
+            let steps = driver.0.iter().map(|(step, _)| *step).collect();
+            let _ = report.send(("run_async", outcome, steps));
+        }
+    });
+    let runs = if cfg!(feature = "async") { 2 } else { 1 };
+    for _ in 0..runs {
+        let (run, outcome, steps) = finished
+            .recv_timeout(Duration::from_secs(10))
+            .expect("warming a FIFO waited for a writer");
+        assert_eq!(outcome, Outcome::Complete, "{run}");
+        assert_eq!(steps.last(), Some(&Step::Retire), "{run}");
+    }
+}
+
+/// Records each step and the deadline it was given.
+#[cfg(feature = "async")]
+struct AsyncRecorder(
+    Vec<(Step, Option<tokio::time::Instant>)>,
+    Vec<std::path::PathBuf>,
+);
+#[cfg(feature = "async")]
+impl AsyncRecorder {
+    fn new(warmup: Vec<std::path::PathBuf>) -> Self {
+        Self(vec![], warmup)
+    }
+}
+#[cfg(feature = "async")]
+impl replacement::AsyncDriver for AsyncRecorder {
+    type Error = Infallible;
+    async fn perform(
+        &mut self,
+        step: Step,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<Progress, Infallible> {
+        self.0.push((step, deadline));
+        Ok(Progress::Done)
+    }
+    fn warmup_paths(&self) -> Vec<std::path::PathBuf> {
+        self.1.clone()
+    }
+}
+
+/// A budget of [`Duration::MAX`] is cut to 30 years instead of overflowing
+/// the deadline. Overlap gives Retire, after Commit, the drain budget;
+/// exclusive gives it to Drain and then restarts the setup budget.
+#[test]
+fn the_longest_budgets_do_not_overflow_their_deadlines() {
+    struct Deadlines(Vec<(Step, Option<Instant>)>);
+    impl Driver for Deadlines {
+        type Error = Infallible;
+        fn perform(
+            &mut self,
+            step: Step,
+            deadline: Option<Instant>,
+        ) -> Result<Progress, Infallible> {
+            self.0.push((step, deadline));
+            Ok(Progress::Done)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
+        .unwrap()
+        .unwrap();
+    let longest = Budgets {
+        setup: Duration::MAX,
+        drain: Some(Duration::MAX),
+    };
+    let years = Duration::from_secs(20 * 365 * 24 * 3600);
+    for (mode, last) in [
+        (Mode::Overlap, Step::Retire),
+        (Mode::Exclusive, Step::Commit),
+    ] {
+        let mut driver = Deadlines(vec![]);
+        let before = Instant::now();
+        assert_eq!(
+            replacement::run(&lock, mode, longest, &mut driver).unwrap(),
+            Outcome::Complete
+        );
+        assert_eq!(driver.0.last().unwrap().0, last);
+        for (step, deadline) in driver.0 {
+            assert!(deadline.unwrap() > before + years, "{mode:?} {step:?}");
+        }
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn the_longest_budgets_do_not_overflow_async_deadlines() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
+        .unwrap()
+        .unwrap();
+    let longest = Budgets {
+        setup: Duration::MAX,
+        drain: Some(Duration::MAX),
+    };
+    let years = Duration::from_secs(20 * 365 * 24 * 3600);
+    for (mode, last) in [
+        (Mode::Overlap, Step::Retire),
+        (Mode::Exclusive, Step::Commit),
+    ] {
+        let mut driver = AsyncRecorder::new(vec![]);
+        let before = tokio::time::Instant::now();
+        assert_eq!(
+            replacement::run_async(&lock, mode, longest, &mut driver)
+                .await
+                .unwrap(),
+            Outcome::Complete
+        );
+        assert_eq!(driver.0.last().unwrap().0, last);
+        for (step, deadline) in driver.0 {
+            assert!(deadline.unwrap() > before + years, "{mode:?} {step:?}");
+        }
+    }
 }
