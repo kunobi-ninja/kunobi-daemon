@@ -1218,6 +1218,7 @@ pub(crate) mod ready {
             wait_all: i32,
             milliseconds: u32,
         ) -> u32;
+        fn SetEvent(event: Handle) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -1336,22 +1337,45 @@ pub(crate) mod ready {
         pipe: OwnedHandle,
         started: Receiver<OwnedHandle>,
         process: Option<OwnedHandle>,
+        /// Signalled by a dropped [`Stop`]: the wait for a connect, a read
+        /// or the daemon's exit ends, and so does reading.
+        stop: OwnedHandle,
         connected: bool,
         /// The daemon exited: read what it left in the pipe, never wait.
         exited: bool,
         ended: bool,
     }
 
+    /// Stops a [`Reader`] when dropped, whatever it is waiting for.
+    #[derive(Debug)]
+    pub(crate) struct Stop(OwnedHandle);
+
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            // SAFETY: the handle is an event this value owns, open until the
+            // drop ends. Setting it only wakes the reader's waits.
+            unsafe {
+                SetEvent(self.0.as_raw_handle());
+            }
+        }
+    }
+
     impl Reader {
-        pub(crate) fn new(pipe: OwnedHandle, started: Receiver<OwnedHandle>) -> Self {
-            Self {
+        pub(crate) fn new(pipe: OwnedHandle, started: Receiver<OwnedHandle>) -> io::Result<Self> {
+            Ok(Self {
                 pipe,
                 started,
                 process: None,
+                stop: new_event()?,
                 connected: false,
                 exited: false,
                 ended: false,
-            }
+            })
+        }
+
+        /// What stops this reader when dropped.
+        pub(crate) fn stop(&self) -> io::Result<Stop> {
+            self.stop.try_clone().map(Stop)
         }
 
         fn process(&mut self) -> Option<Handle> {
@@ -1472,22 +1496,29 @@ pub(crate) mod ready {
 
         /// Wait for `operation`, or for the daemon's exit when `process` is
         /// given, and return the operation's own result and whether the daemon
-        /// exited first. Returns only once the operation is terminal, so the
-        /// kernel never writes into it or its buffer afterwards.
+        /// exited first. Fails once the reader is stopped. Returns only once
+        /// the operation is terminal, so the kernel never writes into it or
+        /// its buffer afterwards.
         fn settle(
             &self,
             operation: &mut Overlapped,
             process: Option<Handle>,
         ) -> io::Result<(io::Result<u32>, bool)> {
             let pipe = self.pipe.as_raw_handle();
-            // The operation's event comes first: when both are signalled the
-            // wait reports it, so data sent just before an exit is read.
-            let handles = [operation.event, process.unwrap_or(operation.event)];
-            let count = if process.is_some() { 2 } else { 1 };
-            // SAFETY: both handles are open for the whole wait.
+            let stop = self.stop.as_raw_handle();
+            // The operation's event comes first: when several are signalled
+            // the wait reports it, so data sent just before an exit is read.
+            let handles = [operation.event, stop, process.unwrap_or(stop)];
+            let count = if process.is_some() { 3 } else { 2 };
+            // SAFETY: every handle counted is open for the whole wait.
             let woke = unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, INFINITE) };
-            let exited = process.is_some() && woke == WAIT_OBJECT_0 + 1;
-            let wait_error = (woke != WAIT_OBJECT_0 && !exited).then(io::Error::last_os_error);
+            let stopped = woke == WAIT_OBJECT_0 + 1;
+            let exited = process.is_some() && woke == WAIT_OBJECT_0 + 2;
+            let wait_error = if stopped {
+                Some(io::Error::other("the readiness channel was dropped"))
+            } else {
+                (woke != WAIT_OBJECT_0 && !exited).then(io::Error::last_os_error)
+            };
             if exited || wait_error.is_some() {
                 // SAFETY: cancels only this operation, which is still live.
                 unsafe {
@@ -1589,7 +1620,7 @@ mod ready_pipe_tests {
         let (mut child, process) = watched("ping", &["-n", "30", "127.0.0.1"]);
         let (started, delivered) = std::sync::mpsc::channel();
         started.send(process).unwrap();
-        let mut reader = ready::Reader::new(pipe, delivered);
+        let mut reader = ready::Reader::new(pipe, delivered).unwrap();
         let mut daemon = open_ready_pipe(&name).unwrap();
         daemon.write_all(b"progress\nready\n").unwrap();
         drop(daemon);
@@ -1611,10 +1642,33 @@ mod ready_pipe_tests {
         started.send(process).unwrap();
         let mut received = Vec::new();
         ready::Reader::new(pipe, delivered)
+            .unwrap()
             .read_to_end(&mut received)
             .unwrap();
         child.wait().unwrap();
         assert!(received.is_empty());
+    }
+
+    #[cfg(feature = "launch")]
+    #[test]
+    fn a_stopped_reader_ends_while_its_daemon_runs_silent() {
+        // The daemon neither connects nor exits, so only the stop can end
+        // the wait; without it the thread waits for as long as the daemon runs.
+        let (_name, pipe) = ready::create().unwrap();
+        let (mut child, process) = watched("ping", &["-n", "30", "127.0.0.1"]);
+        let (started, delivered) = std::sync::mpsc::channel();
+        started.send(process).unwrap();
+        let mut reader = ready::Reader::new(pipe, delivered).unwrap();
+        let stop = reader.stop().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(reader.read(&mut [0u8; 64]).map_err(|error| error.kind()));
+        });
+        drop(stop);
+        let read = finished.recv_timeout(std::time::Duration::from_secs(20));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(read, Ok(Err(io::ErrorKind::Other)));
     }
 
     #[cfg(feature = "launch")]
@@ -1625,6 +1679,7 @@ mod ready_pipe_tests {
         drop(started);
         let mut received = Vec::new();
         ready::Reader::new(pipe, delivered)
+            .unwrap()
             .read_to_end(&mut received)
             .unwrap();
         assert!(received.is_empty());
