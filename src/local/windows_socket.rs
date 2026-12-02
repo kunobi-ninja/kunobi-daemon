@@ -375,6 +375,21 @@ mod tests {
     }
 
     #[test]
+    fn a_pipe_another_user_created_is_an_error_not_a_running_service() {
+        // The squatter's server is this process. A probe that looked the
+        // server up by PID found this user and reported AlreadyRunning, so the
+        // real service never started and said nothing.
+        let name = unique_name("squatted");
+        let Some(_squatter) = super::super::windows::test_pipes::squatted_listener(&name) else {
+            return;
+        };
+        let result = acquire(Path::new(&name))
+            .map(|_| ())
+            .map_err(|BindError::Io(error)| error.raw_os_error());
+        assert_eq!(result, Err(Some(ERROR_ACCESS_DENIED)));
+    }
+
+    #[test]
     fn a_live_pipe_owner_excludes_another_listener_and_drop_releases_it() {
         let name = unique_name("owner");
         let endpoint = Path::new(&name);

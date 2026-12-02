@@ -91,6 +91,67 @@ pub(crate) fn pipe_client_runs_as_this_user(pipe: Handle) -> io::Result<bool> {
     Ok(same_sid(&client, &own))
 }
 
+/// Whether the server of the client-end pipe `pipe` runs as this process's
+/// user, read from the pipe itself: its owner, which the process that created
+/// the pipe's first instance set, against this process's token user and the
+/// default owner its token gives new objects.
+///
+/// The default owner matters for an elevated administrator: Windows can make
+/// the Administrators group, not the user, the owner of what such a process
+/// creates. The token can only assign an owner it holds, so another user
+/// cannot create a pipe that passes this check unless it can already act as an
+/// administrator. Reading the owner needs `READ_CONTROL`, which a client handle
+/// opened for reading has. `Ok(false)` only after a successful SID comparison;
+/// a failed query, or a pipe without an owner, is an error.
+pub(crate) fn pipe_server_runs_as_this_user(pipe: Handle) -> io::Result<bool> {
+    let mut owner = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: `pipe` is the caller's live pipe handle, and `owner` and
+    // `descriptor` are valid output slots. Null group, DACL and SACL slots ask
+    // for nothing else. On success the owner points into the descriptor, which
+    // the call allocates with LocalAlloc.
+    let status = unsafe {
+        GetSecurityInfo(
+            pipe,
+            SE_KERNEL_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    // Keeps the owner SID alive until the comparison below is done.
+    let _descriptor = LocalMemory(descriptor);
+    if owner.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the named pipe reports no owner",
+        ));
+    }
+    // SAFETY: GetCurrentProcess returns a borrowed pseudo-handle.
+    let token = process_token(unsafe { GetCurrentProcess() })?;
+    let user = query_token_sid(&token, TOKEN_USER)?;
+    let default_owner = query_token_sid(&token, TOKEN_OWNER)?;
+    Ok(sid_is_either(owner, &user, &default_owner))
+}
+
+/// Whether `sid` is the SID that `user`, a `TOKEN_USER` buffer, or
+/// `default_owner`, a `TOKEN_OWNER` buffer, names. `sid` must point to a valid
+/// SID.
+fn sid_is_either(sid: *const c_void, user: &[usize], default_owner: &[usize]) -> bool {
+    [user, default_owner].iter().any(|buffer| {
+        // SAFETY: TOKEN_USER and TOKEN_OWNER start with the SID pointer, so
+        // element 0 is that pointer, into the borrowed buffer. The caller
+        // keeps `sid` valid for this call. EqualSid only reads both.
+        unsafe { EqualSid(sid, buffer[0] as *const c_void) != 0 }
+    })
+}
+
 /// Whether two `TOKEN_USER` buffers name the same SID.
 fn same_sid(first: &[usize], second: &[usize]) -> bool {
     // SAFETY: TOKEN_USER starts with a SID_AND_ATTRIBUTES whose first member is
@@ -140,6 +201,12 @@ impl Drop for Impersonating {
 const TOKEN_IMPERSONATE: u32 = 0x0004;
 const TOKEN_QUERY: u32 = 0x0008;
 const ERROR_NO_TOKEN: i32 = 1008;
+/// `TOKEN_INFORMATION_CLASS` values: `TokenUser` and `TokenOwner`.
+const TOKEN_USER: i32 = 1;
+const TOKEN_OWNER: i32 = 4;
+/// `SE_OBJECT_TYPE` for a kernel object, which covers a named pipe's handle.
+const SE_KERNEL_OBJECT: i32 = 6;
+const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
 
 /// The token this thread is impersonating, or `None` when it has none.
 ///
@@ -440,6 +507,16 @@ unsafe extern "system" {
     fn OpenThreadToken(thread: Handle, access: u32, open_as_self: i32, token: *mut Handle) -> i32;
     fn SetThreadToken(thread: *mut Handle, token: Handle) -> i32;
     fn RevertToSelf() -> i32;
+    fn GetSecurityInfo(
+        handle: Handle,
+        object_type: i32,
+        security_info: u32,
+        owner: *mut *mut c_void,
+        group: *mut *mut c_void,
+        dacl: *mut *mut c_void,
+        sacl: *mut *mut c_void,
+        descriptor: *mut *mut c_void,
+    ) -> u32;
 }
 
 /// Memory the OS allocated with `LocalAlloc`.
@@ -481,22 +558,33 @@ pub(crate) fn current_user_sid() -> io::Result<String> {
 
 /// The user of `process`'s token.
 fn token_user(process: Handle) -> io::Result<Vec<usize>> {
+    query_token_user(&process_token(process)?)
+}
+
+/// `process`'s token, opened with `TOKEN_QUERY`.
+fn process_token(process: Handle) -> io::Result<Event> {
     let mut token = ptr::null_mut();
     // SAFETY: process is live and token is a valid output slot.
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    query_token_user(&Event(token))
+    Ok(Event(token))
 }
 
 /// `TOKEN_USER` for `token`, opened with `TOKEN_QUERY`.
 fn query_token_user(token: &Event) -> io::Result<Vec<usize>> {
+    query_token_sid(token, TOKEN_USER)
+}
+
+/// `TOKEN_USER` or `TOKEN_OWNER`, as `class` says, for `token`, opened with
+/// `TOKEN_QUERY`. Both start with a SID pointer into the returned buffer.
+fn query_token_sid(token: &Event, class: i32) -> io::Result<Vec<usize>> {
     let mut needed = 0;
-    // SAFETY: `token` is a live token handle and TokenUser is class 1. A null
-    // buffer with length 0 is the documented size query: the call writes only
-    // through `needed` and returns FALSE with ERROR_INSUFFICIENT_BUFFER, which
-    // is the 122 checked below.
-    let result = unsafe { GetTokenInformation(token.0, 1, ptr::null_mut(), 0, &mut needed) };
+    // SAFETY: `token` is a live token handle and `class` is TokenUser or
+    // TokenOwner. A null buffer with length 0 is the documented size query:
+    // the call writes only through `needed` and returns FALSE with
+    // ERROR_INSUFFICIENT_BUFFER, which is the 122 checked below.
+    let result = unsafe { GetTokenInformation(token.0, class, ptr::null_mut(), 0, &mut needed) };
     if result != 0
         || io::Error::last_os_error().raw_os_error() != Some(122)
         || needed < std::mem::size_of::<usize>() as u32
@@ -507,13 +595,20 @@ fn query_token_user(token: &Event) -> io::Result<Vec<usize>> {
             "cannot size peer token",
         ));
     }
-    // A Vec<usize> gives TOKEN_USER's pointer alignment, which Vec<u8> does not.
+    // A Vec<usize> gives the SID pointer's alignment, which Vec<u8> does not.
     let mut buffer = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
     // SAFETY: the buffer holds at least `needed` bytes, the size the previous
-    // call asked for, and is aligned for the pointer TOKEN_USER starts with.
+    // call asked for, and is aligned for the pointer both classes start with.
     // The kernel writes at most `needed` bytes into it.
-    if unsafe { GetTokenInformation(token.0, 1, buffer.as_mut_ptr().cast(), needed, &mut needed) }
-        == 0
+    if unsafe {
+        GetTokenInformation(
+            token.0,
+            class,
+            buffer.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    } == 0
     {
         return Err(io::Error::last_os_error());
     }
@@ -1725,6 +1820,168 @@ mod server_end_evidence_tests {
         assert_eq!(
             (evidence.pid, evidence.same_user, evidence.user_evidence),
             (this_process(), true, UserEvidence::PidLookup)
+        );
+    }
+}
+
+/// A pipe as another user would leave it after creating it first.
+#[cfg(test)]
+pub(crate) mod test_pipes {
+    use super::*;
+    use interprocess::local_socket::{GenericNamespaced, Listener, ListenerOptions, ToNsName};
+    use interprocess::os::windows::local_socket::ListenerOptionsExt;
+    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+    use windows_sys::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, LUID};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
+        SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    };
+
+    /// Enable `SeRestorePrivilege` in this process's token, which lets it make
+    /// any SID the owner of an object it creates. `false` when the token does
+    /// not hold the privilege, as for a process that is not elevated.
+    fn enable_restore_privilege() -> bool {
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        // SAFETY: a null system name means this machine, the privilege name is
+        // a static NUL-terminated string, and `luid` is a valid output slot.
+        let found = unsafe { LookupPrivilegeValueW(ptr::null(), SE_RESTORE_NAME, &mut luid) };
+        assert_ne!(found, 0, "{}", io::Error::last_os_error());
+        let mut token = ptr::null_mut();
+        // SAFETY: GetCurrentProcess returns a borrowed pseudo-handle and
+        // `token` is a valid output slot.
+        let opened =
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut token) };
+        assert_ne!(opened, 0, "{}", io::Error::last_os_error());
+        let token = Event(token);
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: `token` was opened with TOKEN_ADJUST_PRIVILEGES and
+        // `privileges` lives for the call. A zero-length previous-state buffer
+        // with null pointers asks for no previous state.
+        let adjusted = unsafe {
+            AdjustTokenPrivileges(token.0, 0, &privileges, 0, ptr::null_mut(), ptr::null_mut())
+        };
+        // Read at once: on success the call sets ERROR_NOT_ALL_ASSIGNED when
+        // the token lacks the privilege, and ERROR_SUCCESS otherwise.
+        let error = io::Error::last_os_error();
+        assert_ne!(adjusted, 0, "{error}");
+        error.raw_os_error() != Some(ERROR_NOT_ALL_ASSIGNED as i32)
+    }
+
+    /// A listener on `name` whose pipe SYSTEM owns and everyone may open: what
+    /// another user would leave by creating the pipe first. `None` when this
+    /// process cannot name SYSTEM as an owner.
+    pub(crate) fn squatted_listener(name: &str) -> Option<Listener> {
+        if !enable_restore_privilege() {
+            eprintln!("skipped: this process cannot create a pipe another user owns");
+            return None;
+        }
+        let security =
+            SecurityDescriptor::deserialize(widestring::u16cstr!("O:SYD:P(A;;GA;;;WD)")).unwrap();
+        Some(
+            ListenerOptions::new()
+                .name(name.to_ns_name::<GenericNamespaced>().unwrap())
+                .security_descriptor(security)
+                .create_sync()
+                .unwrap(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod client_end_evidence_tests {
+    use super::*;
+    use crate::{
+        ProcessId,
+        local::{Bound, peer::PeerCredentials, socket::acquire},
+        peer::UserEvidence,
+    };
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn ConvertStringSidToSidW(text: *const u16, sid: *mut *mut c_void) -> i32;
+    }
+
+    fn sid(text: &str) -> LocalMemory {
+        let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sid = ptr::null_mut();
+        // SAFETY: `text` is NUL-terminated and `sid` is a valid output slot.
+        // The SID is allocated with LocalAlloc, which LocalMemory frees.
+        let converted = unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) };
+        assert_ne!(converted, 0, "{}", io::Error::last_os_error());
+        LocalMemory(sid)
+    }
+
+    fn unique_name(tag: &str) -> String {
+        let unique = tempfile::tempdir().unwrap();
+        format!(
+            "daemon-client-end-{tag}-{}-{}",
+            std::process::id(),
+            unique.path().file_name().unwrap().to_string_lossy()
+        )
+    }
+
+    #[test]
+    fn a_pipe_owner_is_this_user_when_it_is_the_token_user_or_default_owner() {
+        // An elevated administrator's objects can be owned by Administrators
+        // (S-1-5-32-544) rather than by the user.
+        let user = sid("S-1-5-21-1-2-3-1001");
+        let default_owner = sid("S-1-5-32-544");
+        let other = sid("S-1-5-21-1-2-3-1002");
+        let user_buffer = [user.0 as usize];
+        let owner_buffer = [default_owner.0 as usize];
+        let owned_by = |owner: &LocalMemory| sid_is_either(owner.0, &user_buffer, &owner_buffer);
+        assert_eq!(
+            (owned_by(&user), owned_by(&default_owner), owned_by(&other)),
+            (true, true, false)
+        );
+    }
+
+    #[test]
+    fn a_client_end_reads_its_servers_user_from_the_pipes_owner() {
+        // The server is this process, so a lookup by PID would agree; only
+        // the evidence shows the owner was read instead.
+        let name = unique_name("owner");
+        let Bound::Won(_listener) = acquire(std::path::Path::new(&name)).unwrap() else {
+            panic!("first owner of {name}")
+        };
+        let client = WindowsDuplex::connect_once(&name).unwrap();
+        let evidence = client.credentials().unwrap();
+        assert_eq!(
+            (evidence.pid, evidence.same_user, evidence.user_evidence),
+            (
+                ProcessId::new(std::process::id()),
+                true,
+                UserEvidence::Connection
+            )
+        );
+    }
+
+    #[test]
+    fn a_client_end_refuses_a_pipe_another_user_created() {
+        // This process serves the pipe, so its PID names this user: a client
+        // that looked the server up by PID would accept it.
+        let name = unique_name("squatted");
+        let Some(_listener) = super::test_pipes::squatted_listener(&name) else {
+            return;
+        };
+        let client = WindowsDuplex::connect_once(&name).unwrap();
+        let evidence = client.credentials().unwrap();
+        assert_eq!(
+            (evidence.pid, evidence.same_user, evidence.user_evidence),
+            (
+                ProcessId::new(std::process::id()),
+                false,
+                UserEvidence::Connection
+            )
         );
     }
 }

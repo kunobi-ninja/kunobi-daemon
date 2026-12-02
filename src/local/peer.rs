@@ -23,12 +23,24 @@
 //! included. The connection carries no user while a client under dynamic
 //! context tracking has not had a message read by the server yet, or when the client allows only
 //! anonymous impersonation; the server then looks the user up by PID instead.
-//! A client has no call that reads its server's context, so it always looks
-//! the server up by PID. A lookup by PID describes whichever process has the
-//! PID now: if the peer has exited while another process holds its handle, a
-//! process that reused the PID is checked instead. `user_evidence` says which
-//! of the two answered. A pipe that reports no PID, or a user that cannot be
-//! read, is an error.
+//! A lookup by PID describes whichever process has the PID now: if the peer
+//! has exited while another process holds its handle, a process that reused
+//! the PID is checked instead. `user_evidence` says which of the two answered,
+//! and a policy that must not rest on a PID can require
+//! [`crate::peer::UserEvidence::Connection`].
+//!
+//! A client has no call that reads its server's context, and any local user
+//! can create a pipe of any name, so a client never looks its server up by
+//! PID. It reads the pipe's owner through its own handle instead. Windows sets
+//! the owner when the pipe's first instance is created, from the creating
+//! token, and a token can only assign an owner it holds. `same_user` is true
+//! when the owner is this process's token user, or the default owner its token
+//! gives new objects: an elevated administrator's pipes can be owned by the
+//! Administrators group instead of the user. That evidence is
+//! [`crate::peer::UserEvidence::Connection`]. It describes who created the
+//! pipe, not the process serving this instance: SYSTEM and administrators may
+//! add instances to a pipe from [`super::socket::acquire`]. A pipe that
+//! reports no PID, or a user or owner that cannot be read, is an error.
 
 use crate::peer::Credentials;
 use std::io;
