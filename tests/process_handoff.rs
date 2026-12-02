@@ -57,7 +57,8 @@ impl kunobi_daemon::replacement::AsyncDriver for ExclusiveReplacement {
                     return Err(io::Error::other("candidate lost readiness"));
                 }
             }
-            Step::Retire => unreachable!("exclusive mode"),
+            // Retire and any later step belong to other modes.
+            _ => unreachable!("exclusive mode"),
         }
         Ok(Progress::Done)
     }
@@ -85,10 +86,7 @@ async fn exclusive_coordinator_drains_the_reply_before_starting_and_the_same_rel
         let result = replacement::run_async(
             &lock,
             Mode::Exclusive,
-            Budgets {
-                setup: BUDGET,
-                drain: None,
-            },
+            Budgets::new(BUDGET, None),
             &mut driver,
         )
         .await

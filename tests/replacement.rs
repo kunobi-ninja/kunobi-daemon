@@ -32,10 +32,7 @@ impl Driver for Recorder {
     }
 }
 fn budgets() -> Budgets {
-    Budgets {
-        setup: Duration::from_secs(1),
-        drain: None,
-    }
+    Budgets::new(Duration::from_secs(1), None)
 }
 
 #[test]

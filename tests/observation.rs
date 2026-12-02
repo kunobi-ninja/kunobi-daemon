@@ -12,11 +12,7 @@ use std::{
 #[test]
 fn full_application_pool_cannot_starve_control_and_every_pool_is_bounded() {
     for capacity in [64, 128, 256] {
-        let admission = Arc::new(Admission::new(Limits {
-            application: capacity,
-            control: 2,
-            handshakes: 1,
-        }));
+        let admission = Arc::new(Admission::new(Limits::new(1, capacity, 2)));
         let sessions: Vec<_> = (0..capacity)
             .map(|_| admission.try_acquire(Pool::Application).unwrap())
             .collect();
@@ -39,11 +35,7 @@ fn full_application_pool_cannot_starve_control_and_every_pool_is_bounded() {
 
 #[test]
 fn concurrent_admission_never_exceeds_capacity_and_zero_disables_a_pool() {
-    let admission = Arc::new(Admission::new(Limits {
-        application: 3,
-        control: 0,
-        handshakes: 0,
-    }));
+    let admission = Arc::new(Admission::new(Limits::new(0, 3, 0)));
     let barrier = Arc::new(std::sync::Barrier::new(17));
     let threads: Vec<_> = (0..16)
         .map(|_| {
@@ -324,11 +316,7 @@ mod properties {
             limits in [0usize..4, 0usize..4, 0usize..4],
             ops in proptest::collection::vec(admission_op(), 0..64),
         ) {
-            let admission = Arc::new(Admission::new(Limits {
-                handshakes: limits[0],
-                application: limits[1],
-                control: limits[2],
-            }));
+            let admission = Arc::new(Admission::new(Limits::new(limits[0], limits[1], limits[2])));
             let mut held: [Vec<Permit>; 3] = Default::default();
             let mut rejected = [0u64; 3];
             for op in ops {

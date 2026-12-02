@@ -61,10 +61,7 @@ impl Evidence for Script {
     }
 }
 
-const BUDGET: Budget = Budget {
-    commit: Duration::from_secs(2),
-    proof: Duration::from_millis(300),
-};
+const BUDGET: Budget = Budget::new(Duration::from_secs(2), Duration::from_millis(300));
 
 #[test]
 fn default_evidence_wait_prevents_immediate_repeated_probes() {
@@ -124,10 +121,7 @@ fn a_committed_candidate_that_never_answers_is_reported_committed_after_the_proo
 fn a_zero_proof_budget_reports_the_first_unproven_commit() {
     let mut script = Script::new();
     script.commit_at_round = Some(0);
-    let budget = Budget {
-        proof: Duration::ZERO,
-        ..BUDGET
-    };
+    let budget = Budget::new(BUDGET.commit, Duration::ZERO);
     assert_eq!(
         await_selection(budget, &mut script),
         Ok(Selection::Committed)
@@ -138,10 +132,7 @@ fn a_zero_proof_budget_reports_the_first_unproven_commit() {
 #[test]
 fn a_candidate_that_never_commits_is_not_committed_at_the_commit_budget() {
     let mut script = Script::new();
-    let budget = Budget {
-        commit: Duration::from_millis(200),
-        ..BUDGET
-    };
+    let budget = Budget::new(Duration::from_millis(200), BUDGET.proof);
     let start = Instant::now();
     assert_eq!(
         await_selection(budget, &mut script),
@@ -188,10 +179,7 @@ fn a_proof_returned_after_the_round_deadline_is_rejected() {
             Ok(Some(()))
         }
     }
-    let budget = Budget {
-        commit: Duration::from_millis(50),
-        proof: Duration::ZERO,
-    };
+    let budget = Budget::new(Duration::from_millis(50), Duration::ZERO);
     assert_eq!(
         await_selection(budget, &mut Late),
         Ok(Selection::NotCommitted)
@@ -228,10 +216,7 @@ fn a_commit_during_the_last_probe_is_not_reported_as_not_committed() {
     // The record read before the probe is stale when it ends at the commit
     // budget. Reporting NotCommitted from it let the caller discard, and so
     // stop, the daemon that had just been selected.
-    let budget = Budget {
-        commit: Duration::from_millis(100),
-        proof: Duration::from_millis(50),
-    };
+    let budget = Budget::new(Duration::from_millis(100), Duration::from_millis(50));
     let mut evidence = CommitsDuringALongProbe {
         committed: false,
         reads: 0,
@@ -245,10 +230,7 @@ fn a_commit_during_the_last_probe_is_not_reported_as_not_committed() {
 
 #[test]
 fn unbounded_budgets_do_not_overflow_the_deadline() {
-    let budget = Budget {
-        commit: Duration::MAX,
-        proof: Duration::MAX,
-    };
+    let budget = Budget::new(Duration::MAX, Duration::MAX);
     let mut script = Script::new();
     script.ready_at_round = Some(1);
     assert_eq!(
@@ -376,10 +358,7 @@ mod asynchronous {
         // Reading the record after the slow probe of the incumbent would start
         // the 20ms budget there and spend it waiting, so the candidate's own
         // probe never got a chance. Read first, and that probe gets all of it.
-        let budget = Budget {
-            commit: Duration::from_secs(2),
-            proof: Duration::from_millis(20),
-        };
+        let budget = Budget::new(Duration::from_secs(2), Duration::from_millis(20));
         let mut evidence = SlowIncumbent {
             committed: false,
             probes: 0,
@@ -436,10 +415,7 @@ mod asynchronous {
 
     #[tokio::test(start_paused = true)]
     async fn a_commit_during_the_last_probe_is_not_reported_as_not_committed() {
-        let budget = Budget {
-            commit: Duration::from_millis(100),
-            proof: Duration::from_millis(50),
-        };
+        let budget = Budget::new(Duration::from_millis(100), Duration::from_millis(50));
         let mut evidence = CommitsDuringAHungProbe {
             committed: false,
             reads: 0,
@@ -453,10 +429,7 @@ mod asynchronous {
 
     #[tokio::test(start_paused = true)]
     async fn unbounded_budgets_do_not_overflow_the_deadline() {
-        let budget = Budget {
-            commit: Duration::MAX,
-            proof: Duration::MAX,
-        };
+        let budget = Budget::new(Duration::MAX, Duration::MAX);
         let mut handoff = Handoff {
             committed: Arc::new(AtomicBool::new(false)),
             probes: 0,
@@ -484,10 +457,7 @@ mod asynchronous {
             async fn wait(&mut self, _until: Instant) {}
         }
         let start = Instant::now();
-        let budget = Budget {
-            commit: Duration::from_secs(1),
-            proof: Duration::ZERO,
-        };
+        let budget = Budget::new(Duration::from_secs(1), Duration::ZERO);
         assert_eq!(
             await_selection_async(budget, &mut Woken(0)).await,
             Ok(Selection::Current(()))

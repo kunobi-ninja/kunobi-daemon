@@ -128,9 +128,11 @@ so a commit that lands while that probe runs out the budget is reported as
 `Committed`. The commit budget covers startup. The proof budget starts when a
 round reads the commit and bounds the probes after it. Polling is the default
 wait between rounds; a source that can be woken replaces it without changing
-these rules. A candidate's exit is such a source: `Candidate::exit_handle`
-gives a `local::ProcessHandle` to wait on between probes, so a candidate that
-dies before it is ready ends the wait at once instead of after the budget.
+these rules. A candidate's exit is such a source: `Candidate::exits_by`, or
+`Candidate::exited` with `async`, waits on its exit between probes, so a
+candidate that dies before it is ready ends the wait at once instead of after
+the budget. The exit handle itself is only lent out shared, so a caller cannot
+swap it for one that follows another process.
 `Candidate::from` takes a daemon started by `launch::DaemonCommand`, so a
 replacement started detached and with a readiness channel is still stopped if
 dropped before selection; take the channel before converting. A dropped
@@ -441,7 +443,8 @@ when the limit passes and checks it before and after each refresh; a refresh
 callback that never completes still delays it, so refresh must be bounded. The application decides how to end
 those sessions. `Snapshot::superseded_for` reports how long the
 drain has been running. Persist `retry::State` against the application's candidate
-fingerprint before a recovery launch, including candidates that can die after commit.
+fingerprint before a recovery launch, including candidates that can die after commit,
+and restore it with `retry::State::new`.
 
 ## Stable endpoint with listener handoff: not adopted
 

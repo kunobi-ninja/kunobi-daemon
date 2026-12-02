@@ -113,6 +113,8 @@ pub use unix::UnixDuplex as PlatformDuplex;
 #[cfg(windows)]
 pub use windows::WindowsDuplex as PlatformDuplex;
 
+#[cfg(feature = "async")]
+pub(crate) use process::child_exited;
 pub use process::{ProcessHandle, process_has_exited, process_state};
 pub(crate) use process::{kill_child, wait_child};
 // Same name, same signature on both platforms. Everything else in `unix` and

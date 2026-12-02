@@ -54,18 +54,52 @@ impl Candidate {
             Process::Daemon(daemon) => daemon.try_wait(),
         }
     }
-    /// The candidate's exit as an event, for a verifier that waits on it
-    /// between probes instead of sleeping. The handle is opened by
-    /// [`Self::new`]; this fails if that could not be done, and
-    /// [`Self::wait_until`] then asks the child directly.
+    /// The handle that follows the candidate's exit: its PID, and whether it
+    /// has an exit event. The handle is opened by [`Self::new`]; this fails
+    /// if that could not be done, and the waits then ask the child directly.
+    ///
+    /// The handle is only lent out shared, so it cannot be replaced by one
+    /// for another process: stopping an unselected candidate and the waits
+    /// rely on it. A verifier that waits on the exit between probes uses
+    /// [`Self::exits_by`], or `exited` under the `async` feature.
     #[cfg(feature = "local")]
-    pub fn exit_handle(&mut self) -> io::Result<&mut ProcessHandle> {
-        match &mut self.process {
+    pub fn exit_handle(&self) -> io::Result<&ProcessHandle> {
+        match &self.process {
             Process::Child { exit, .. } => exit
-                .as_mut()
+                .as_ref()
                 .ok_or_else(|| io::Error::other("the candidate's exit handle could not be opened")),
             #[cfg(feature = "launch")]
             Process::Daemon(daemon) => Ok(daemon.exit_handle()),
+        }
+    }
+    /// Block until the candidate exits or `deadline` passes, without
+    /// collecting its status. True if it exited.
+    ///
+    /// On the exit handle's event the candidate is left unreaped. Without
+    /// an event this asks the child through [`Self::try_wait`], which reaps
+    /// it and keeps its status.
+    #[cfg(feature = "local")]
+    pub fn exits_by(&mut self, deadline: std::time::Instant) -> io::Result<bool> {
+        match &mut self.process {
+            Process::Child { child, exit } => {
+                crate::local::wait_child(|| child.try_wait(), exit.as_mut(), deadline)
+            }
+            #[cfg(feature = "launch")]
+            Process::Daemon(daemon) => daemon.exits_by(deadline),
+        }
+    }
+    /// Complete when the candidate exits, for a verifier that awaits it
+    /// together with a probe. As [`Self::exits_by`] without a deadline;
+    /// bound it with `tokio::time::timeout_at`. Cancelling the future stops
+    /// only this wait. On Unix it needs a runtime with I/O enabled.
+    #[cfg(all(feature = "local", feature = "async"))]
+    pub async fn exited(&mut self) -> io::Result<()> {
+        match &mut self.process {
+            Process::Child { child, exit } => {
+                crate::local::child_exited(|| child.try_wait(), exit.as_mut()).await
+            }
+            #[cfg(feature = "launch")]
+            Process::Daemon(daemon) => daemon.exited().await,
         }
     }
     /// Block until the candidate exits or `deadline` passes: its exit status,

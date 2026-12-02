@@ -329,6 +329,28 @@ pub(crate) fn wait_child(
     }
 }
 
+/// Complete when a child this process owns exits: [`wait_child`] without a
+/// deadline, for an async caller.
+#[cfg(feature = "async")]
+pub(crate) async fn child_exited(
+    mut try_wait: impl FnMut() -> io::Result<Option<ExitStatus>>,
+    exit: Option<&mut ProcessHandle>,
+) -> io::Result<()> {
+    if let Some(exit) = exit.filter(|exit| !exit.is_pid_only()) {
+        return exit.exited().await;
+    }
+    let mut pause = crate::backoff::FIRST;
+    while try_wait()?.is_none() {
+        let nap = crate::backoff::next_pause(&mut pause, None).expect("no deadline");
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Without an exit event the child is asked through try_wait, with backoff."
+        )]
+        tokio::time::sleep(nap).await;
+    }
+    Ok(())
+}
+
 /// Kill a child this process owns, unless it has already exited.
 ///
 /// `kill` is the child's own kill, `Child::kill` or its Windows counterpart,
@@ -727,6 +749,76 @@ mod tests {
         assert!(exit.exited_until(deadline).await.unwrap());
         exit.exited().await.unwrap();
         assert!(exit.has_exited().unwrap());
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn an_owned_child_is_awaited_on_its_exit_event_and_left_unreaped() {
+        let mut child = blocked_child();
+        let mut exit = ProcessHandle::for_child(&child).unwrap();
+        let waited = child_exited(|| child.try_wait(), Some(&mut exit));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), waited)
+                .await
+                .is_err(),
+            "the exit future completed while the child was still running"
+        );
+
+        release(&mut child);
+        let waited = child_exited(|| child.try_wait(), Some(&mut exit));
+        tokio::time::timeout(Duration::from_secs(30), waited)
+            .await
+            .unwrap()
+            .unwrap();
+        // The event leaves the child for its owner to wait for.
+        #[cfg(target_os = "linux")]
+        assert!(listed(child.id()));
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    /// As the blocking wait: outside Linux a PID check reads an exited,
+    /// unreaped child as running, so the child is asked directly.
+    #[cfg(all(unix, feature = "async"))]
+    #[tokio::test]
+    async fn an_owned_child_whose_handle_follows_only_its_pid_is_awaited_through_try_wait() {
+        let mut child = blocked_child();
+        let mut exit = pid_only(&child);
+        let waited = child_exited(|| child.try_wait(), Some(&mut exit));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), waited)
+                .await
+                .is_err()
+        );
+
+        release(&mut child);
+        let waited = child_exited(|| child.try_wait(), Some(&mut exit));
+        tokio::time::timeout(Duration::from_secs(20), waited)
+            .await
+            .unwrap()
+            .unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(!listed(child.id()));
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn an_owned_child_without_a_handle_is_awaited_through_try_wait() {
+        let mut child = blocked_child();
+        let waited = child_exited(|| child.try_wait(), None);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), waited)
+                .await
+                .is_err()
+        );
+
+        release(&mut child);
+        let waited = child_exited(|| child.try_wait(), None);
+        tokio::time::timeout(Duration::from_secs(30), waited)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(3));
     }
 

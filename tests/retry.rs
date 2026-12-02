@@ -3,11 +3,7 @@ use kunobi_daemon::retry::{Policy, State};
 
 #[test]
 fn persisted_attempts_bound_post_commit_crash_loops_and_delays() {
-    let policy = Policy {
-        limit: 6,
-        delay: 30,
-        maximum_delay: 300,
-    };
+    let policy = Policy::new(6, 30, 300);
     let mut state = State::default();
     assert!(state.allowed(policy, 100));
     for delay in [60, 120, 240, 300, 300, 300] {
@@ -27,6 +23,19 @@ fn persisted_attempts_bound_post_commit_crash_loops_and_delays() {
     assert_eq!(state.next_attempt, u64::MAX);
 }
 
+#[test]
+fn a_restored_state_continues_its_campaign() {
+    let policy = Policy::new(2, 10, 100);
+    let mut state = State::default();
+    state.reserve(policy, 1_000);
+    let mut restored = State::new(state.attempts, state.next_attempt);
+    assert_eq!((restored.attempts, restored.next_attempt), (1, 1_020));
+    assert!(!restored.allowed(policy, 1_019));
+    assert!(restored.allowed(policy, 1_020));
+    restored.reserve(policy, 1_020);
+    assert_eq!(restored.next(policy), None);
+}
+
 /// Whole campaigns under generated policies and retry times.
 mod properties {
     use super::*;
@@ -34,11 +43,8 @@ mod properties {
 
     fn policy() -> impl Strategy<Value = Policy> {
         let seconds = || prop_oneof![Just(0u64), 1u64..3_600, any::<u64>()];
-        (0u64..12, seconds(), seconds()).prop_map(|(limit, delay, maximum_delay)| Policy {
-            limit,
-            delay,
-            maximum_delay,
-        })
+        (0u64..12, seconds(), seconds())
+            .prop_map(|(limit, delay, maximum_delay)| Policy::new(limit, delay, maximum_delay))
     }
 
     proptest! {

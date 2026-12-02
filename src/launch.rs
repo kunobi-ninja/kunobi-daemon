@@ -114,6 +114,7 @@ pub fn spawn_detached(command: &mut Command) -> io::Result<Child> {
 
 /// Where a daemon's stdout or stderr goes. Its stdin is always the null device.
 #[derive(Debug, Default)]
+#[non_exhaustive]
 pub enum DaemonOutput {
     /// Discard the stream.
     #[default]
@@ -504,7 +505,7 @@ impl DaemonChild {
     ///
     /// The status comes from waiting for the child, so in a process that
     /// ignores SIGCHLD, where the kernel discards it, this fails after the
-    /// exit. [`Self::exit_handle`] still reports the exit there.
+    /// exit. [`Self::exits_by`] still reports the exit there.
     pub fn wait_until(&mut self, deadline: Instant) -> io::Result<Option<ExitStatus>> {
         if self.exits_by(deadline)? {
             self.inner.wait().map(Some)
@@ -513,17 +514,47 @@ impl DaemonChild {
         }
     }
 
-    /// Whether the daemon exits by `deadline`. Where the handle follows only
-    /// the PID, this asks the child instead: see
+    /// Block until the daemon exits or `deadline` passes, without collecting
+    /// its status. True if it exited; `Instant::now()` checks without
+    /// blocking.
+    ///
+    /// This waits on the exit handle, which leaves the daemon unreaped, so
+    /// it also works in a process that ignores SIGCHLD. Where the handle
+    /// follows only the PID, this asks the child through [`Self::try_wait`]
+    /// instead, which reaps it and keeps its status: see
     /// [`crate::local::ProcessHandle`]'s fallback.
-    fn exits_by(&mut self, deadline: Instant) -> io::Result<bool> {
+    pub fn exits_by(&mut self, deadline: Instant) -> io::Result<bool> {
         crate::local::wait_child(|| self.inner.try_wait(), Some(&mut self.exit), deadline)
     }
 
-    /// The daemon's exit as an event, for a caller that waits on it together
-    /// with other work, for example with `exited` under the `async` feature.
-    pub fn exit_handle(&mut self) -> &mut ProcessHandle {
-        &mut self.exit
+    /// The handle that follows the daemon's exit, opened at spawn: its PID,
+    /// and whether it has an exit event.
+    ///
+    /// The handle is only lent out shared, so it cannot be replaced by one
+    /// for another process: [`Self::kill`] and the waits rely on it. Wait
+    /// with [`Self::exits_by`], or `exited` under the `async` feature.
+    /// Replacing it does not compile:
+    ///
+    /// ```compile_fail
+    /// # fn swap(daemon: &mut kunobi_daemon::launch::DaemonChild, other: kunobi_daemon::local::ProcessHandle) {
+    /// *daemon.exit_handle() = other;
+    /// # }
+    /// ```
+    pub fn exit_handle(&self) -> &ProcessHandle {
+        &self.exit
+    }
+
+    /// Complete when the daemon exits, for a caller that waits on it together
+    /// with other work. Bound it with `tokio::time::timeout_at`.
+    ///
+    /// The exit handle's event leaves the daemon unreaped. Where the handle
+    /// follows only the PID, this asks the child through [`Self::try_wait`]
+    /// instead, which reaps it; its status stays available to
+    /// [`Self::try_wait`] and [`Self::wait`]. Cancelling the future stops
+    /// only this wait. On Unix it needs a runtime with I/O enabled.
+    #[cfg(feature = "async")]
+    pub async fn exited(&mut self) -> io::Result<()> {
+        crate::local::child_exited(|| self.inner.try_wait(), Some(&mut self.exit)).await
     }
 
     /// Probe with `is_live` until it succeeds, the daemon fails, or
@@ -1100,7 +1131,7 @@ mod tests {
         // A failed exit still gets one probe, which can reach another daemon.
         let (mut child, held) = held_daemon();
         held.release();
-        child.exit_handle().wait().unwrap();
+        assert!(child.exits_by(Instant::now() + SILENCE).unwrap());
         assert_eq!(child.exit_handle().pid(), child.id());
         let mut probes = 0;
         let outcome = child
@@ -1157,7 +1188,7 @@ mod tests {
     fn a_daemon_that_exits_cleanly_with_nobody_serving_ends_at_the_deadline() {
         let (mut child, held) = held_daemon_exiting(0);
         held.release();
-        child.exit_handle().wait().unwrap();
+        assert!(child.exits_by(Instant::now() + SILENCE).unwrap());
         let mut probes = 0;
         let deadline = Instant::now() + Duration::from_millis(300);
         let outcome = child
@@ -1222,7 +1253,7 @@ mod tests {
         // The kernel reaps the daemon as it exits, and its PID is free for
         // another process. Killing it must not signal that PID, nor fail.
         let mut child = exits("3");
-        child.exit_handle().wait().unwrap();
+        assert!(child.exits_by(Instant::now() + SILENCE).unwrap());
         assert!(
             reaped_soon(child.id()),
             "the kernel did not reap the daemon"
@@ -1235,7 +1266,7 @@ mod tests {
 
         // Without a status the exit counts as clean, so probing goes on.
         let mut child = exits("3");
-        child.exit_handle().wait().unwrap();
+        assert!(child.exits_by(Instant::now() + SILENCE).unwrap());
         let deadline = Instant::now() + Duration::from_millis(300);
         let outcome = child.wait_until_live(deadline, || false).unwrap();
         assert_eq!(outcome, Startup::Exited);
@@ -1244,7 +1275,7 @@ mod tests {
         // An unselected candidate that already exited is dropped without a
         // signal or a hang, whichever way it was started.
         let mut candidate = crate::Candidate::from(exits("0"));
-        candidate.exit_handle().unwrap().wait().unwrap();
+        assert!(candidate.exits_by(Instant::now() + SILENCE).unwrap());
         assert!(reaped_soon(candidate.id()));
         let started = Instant::now();
         drop(candidate);
@@ -1253,7 +1284,7 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "exit 0"]);
         let mut candidate = crate::Candidate::new(spawn(&mut command).unwrap());
-        candidate.exit_handle().unwrap().wait().unwrap();
+        assert!(candidate.exits_by(Instant::now() + SILENCE).unwrap());
         assert!(reaped_soon(candidate.id()));
         let started = Instant::now();
         drop(candidate);
@@ -1496,7 +1527,7 @@ mod tests {
         // the daemon's own 30 seconds.
         let deadline = Instant::now() + Duration::from_secs(10);
         assert!(
-            child.exit_handle().wait_until(deadline).unwrap(),
+            child.exits_by(deadline).unwrap(),
             "the daemon still runs after kill"
         );
         // A second kill of the exited daemon is not an error.
@@ -1509,6 +1540,39 @@ mod tests {
         }
         #[cfg(windows)]
         assert!(!status.success());
+    }
+
+    /// The exit handle is lent out shared, so callers wait through the
+    /// daemon, or through the candidate that took it.
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn an_async_caller_waits_for_the_daemons_exit_through_the_daemon() {
+        let mut child = silent_daemon().spawn().unwrap();
+        assert_eq!(child.exit_handle().pid(), child.id());
+        assert!(!child.exits_by(Instant::now()).unwrap());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), child.exited())
+                .await
+                .is_err(),
+            "the exit future completed while the daemon was still running"
+        );
+        child.kill().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), child.exited())
+            .await
+            .expect("the daemon still runs after kill")
+            .unwrap();
+        assert!(child.exits_by(Instant::now()).unwrap());
+        assert!(!child.wait().unwrap().success());
+
+        let mut candidate = crate::Candidate::from(silent_daemon().spawn().unwrap());
+        assert_eq!(candidate.exit_handle().unwrap().pid(), candidate.id());
+        assert!(!candidate.exits_by(Instant::now()).unwrap());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), candidate.exited())
+                .await
+                .is_err(),
+            "the exit future completed while the candidate was still running"
+        );
     }
 
     #[test]
@@ -1542,12 +1606,7 @@ mod tests {
         let mut channel = child.take_readiness().unwrap();
         // Both observers follow the same daemon: opening its exit handle
         // must neither lose the readiness descriptor nor keep it alive.
-        assert!(
-            child
-                .exit_handle()
-                .wait_until(Instant::now() + SILENCE)
-                .unwrap()
-        );
+        assert!(child.exits_by(Instant::now() + SILENCE).unwrap());
         assert_eq!(channel.wait(SILENCE), Err(NotReady::Died));
         // It exited with code zero, as a daemon that lost the bind election
         // does, so probing goes on until the deadline.

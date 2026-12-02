@@ -91,7 +91,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 // A fixed endpoint needs no selected-generation record.
                 Step::Commit => {}
-                Step::Retire => unreachable!("exclusive replacement"),
+                // Exclusive replacement never retires. Refuse a step added
+                // for another mode instead of guessing what it needs.
+                step => return Err(io::Error::other(format!("unexpected step {step:?}"))),
             }
             Ok(Progress::Done)
         }
@@ -113,10 +115,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let outcome = replacement::run(
         &lock,
         Mode::Exclusive,
-        Budgets {
-            setup: Duration::from_secs(8),
-            drain: Some(Duration::from_secs(30)),
-        },
+        Budgets::new(Duration::from_secs(8), Some(Duration::from_secs(30))),
         &mut driver,
     )?;
     println!("{outcome:?}");
