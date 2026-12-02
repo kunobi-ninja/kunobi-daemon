@@ -449,4 +449,27 @@ mod error_tests {
             assert!(std::error::Error::source(&failure).is_none());
         }
     }
+
+    #[test]
+    fn a_failure_names_its_step_and_reason() {
+        let failure = |step, reason| Failure {
+            step,
+            committed: false,
+            reason,
+        };
+        let messages = [
+            failure(Step::Verify, Reason::Deadline),
+            failure(Step::Start, Reason::Adapter("failed to spawn")),
+            failure(Step::Retire, Reason::InvalidProgress),
+        ]
+        .map(|failure| failure.to_string());
+        assert_eq!(
+            messages,
+            [
+                "replacement Verify failed: deadline expired",
+                "replacement Start failed: failed to spawn",
+                "replacement Retire failed: invalid adapter progress",
+            ]
+        );
+    }
 }

@@ -21,6 +21,10 @@ fn counter_loss_uses_selected_and_reserved_generations_and_corruption_fails() {
     assert!(allocate(&lock, root.path(), &counter, 40).is_err());
     std::fs::write(&counter, u64::MAX.to_string()).unwrap();
     assert!(allocate(&lock, root.path(), &counter, 40).is_err());
+    // A counter that cannot be read as text fails instead of counting as absent.
+    std::fs::write(&counter, [0xFF, 0xFE]).unwrap();
+    let error = allocate(&lock, root.path(), &counter, 40).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[test]
@@ -48,6 +52,22 @@ async fn staged_candidate_expires_but_selected_generation_does_not() {
     tokio::time::advance(Duration::from_secs(31)).await;
     assert!(staged.retire_if_idle(Duration::from_secs(30)));
     assert!(!selected.retire_if_idle(Duration::from_secs(30)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_staged_candidate_outlives_its_staging_lifetime_unless_it_is_selected() {
+    let lifetime = Duration::from_secs(30);
+    let staged = Generation::new(3, 2, true);
+    let promoted = Generation::new(3, 2, true);
+    promoted.select(3).unwrap();
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(!staged.retire_if_idle(lifetime));
+    tokio::time::advance(Duration::from_secs(20)).await;
+    // The lifetime has to be exceeded, not only reached.
+    assert!(!staged.retire_if_idle(lifetime));
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(!promoted.retire_if_idle(lifetime));
+    assert!(staged.retire_if_idle(lifetime));
 }
 
 #[tokio::test]

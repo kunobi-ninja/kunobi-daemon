@@ -115,3 +115,27 @@ async fn cancelled_waiter_does_not_reopen_admission() {
         DrainOutcome::Complete
     );
 }
+
+#[test]
+fn only_the_last_guard_of_a_drain_completes_it() {
+    use kunobi_daemon::observation::{Event, Observations};
+    let observations = Arc::new(Observations::default());
+    let lifecycle = Arc::new(Lifecycle::observed(Arc::clone(&observations)));
+    let events = || {
+        observations
+            .take_events()
+            .iter()
+            .map(|event| event.event)
+            .collect::<Vec<_>>()
+    };
+    // A request that finishes while admission is open completes no drain.
+    drop(lifecycle.begin().unwrap());
+    assert!(events().is_empty());
+    let first = lifecycle.begin().unwrap();
+    let second = lifecycle.begin().unwrap();
+    assert!(lifecycle.start_drain());
+    drop(first);
+    assert_eq!(events(), [Event::DrainStarted]);
+    drop(second);
+    assert_eq!(events(), [Event::DrainCompleted]);
+}

@@ -68,4 +68,16 @@ exclude_re = [
     # O_NOFOLLOW and O_NONBLOCK share no bits, so `^` gives the same flags as
     # `|`. The `&` mutant stays in scope.
     '^src/publication\.rs:.*replace \| with \^ in read_regular',
+    # The default body is `Vec::new()`, which is what `vec![]` builds. The
+    # `vec![Default::default()]` mutant stays in scope.
+    '^src/replacement\.rs:.*replace (Async)?Driver::warmup_paths -> Vec<std::path::PathBuf> with vec!\[\]$',
+    # Compares against a std `Instant` read just before. Telling `<` from `<=`
+    # needs the clock to read exactly the deadline, which a test cannot
+    # arrange. The async selection wait runs on Tokio's paused clock, which
+    # can, and stays in scope.
+    '^src/selection\.rs:.*replace < with <= in await_selection$',
+    '^src/warmup\.rs:.*replace < with <= in spawn_when_free$',
+    # Compiles only on Windows, where `Target` has no `Default` and the
+    # mutant does not build. Linux runs cannot execute it.
+    '^src/launch\.rs:.*\bDaemonCommand::spawn::target\b',
 ]

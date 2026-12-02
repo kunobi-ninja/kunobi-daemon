@@ -231,3 +231,29 @@ async fn cancelled_replacement_releases_upgrade_lock() {
     assert!(task.await.unwrap_err().is_cancelled());
     assert!(ProcessLock::try_acquire(&path).unwrap().is_some());
 }
+
+#[test]
+fn an_upgrade_error_names_its_phase_and_keeps_its_source() {
+    use std::error::Error;
+    let failure = || std::io::Error::other("refused");
+    let errors = [
+        UpgradeError::Probe(failure()),
+        UpgradeError::Replace(failure()),
+        UpgradeError::Lock(failure()),
+        UpgradeError::Deadline,
+    ];
+    assert_eq!(
+        errors.each_ref().map(ToString::to_string),
+        [
+            "daemon health probe failed: refused",
+            "daemon replacement failed: refused",
+            "daemon upgrade lock failed: refused",
+            "daemon did not become current before the deadline",
+        ]
+    );
+    let sources = errors
+        .each_ref()
+        .map(|error| error.source().map(ToString::to_string));
+    let refused = Some("refused".to_owned());
+    assert_eq!(sources, [refused.clone(), refused.clone(), refused, None]);
+}
