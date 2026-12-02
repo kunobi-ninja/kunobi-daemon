@@ -107,8 +107,11 @@ def check_schema_checker(released):
 def frozen_contract(old, new):
     schema = "proto/lifecycle.proto"
     released = (old / schema).read_text()
-    check_schema_checker(released)
-    problems = schema_problems(released, (new / schema).read_text())
+    current = (new / schema).read_text()
+    # Self-test on the current schema, so a schema change that breaks an edit
+    # fails in its own pull request rather than after the next release.
+    check_schema_checker(current)
+    problems = schema_problems(released, current)
     assert not problems, f"lifecycle schema is incompatible: {problems}"
     for file, pattern in [
         ("src/wire.rs", r"pub const VERSION: u32 = \d+;"),
@@ -175,6 +178,18 @@ def refusal(server, client, reads_refusal):
                 process.wait(timeout=5)
 
 
+def version(source):
+    return "v" + re.search(r'^version = "([^"]+)"', (source / "Cargo.toml").read_text(), re.M).group(1)
+
+
+def reads_refusals(source):
+    return "reads_refusal" in (source / "proto/lifecycle.proto").read_text()
+
+
+def can_retire(source):
+    return '"retiring"' in (source / "examples/lifecycle_server.rs").read_text()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("old", type=Path)
@@ -183,15 +198,20 @@ def main():
     old, new = args.old.resolve(), args.new.resolve()
     frozen_contract(old, new)
     with tempfile.TemporaryDirectory(prefix="kdaemon-build-") as directory:
-        binaries = {"v0.8.0": build(old, Path(directory) / "old"), "current": build(new, Path(directory) / "new")}
+        trees = {version(old): old, "current": new}
+        binaries = {name: build(tree, Path(directory) / name) for name, tree in trees.items()}
         for server_name, server in binaries.items():
             for client_name, client in binaries.items():
                 check(server, client)
                 print(f"PASS server={server_name} client={client_name}", flush=True)
-        # Only the current server can retire; the old one ignores the argument.
-        for client_name, client in binaries.items():
-            refusal(binaries["current"], client, reads_refusal=client_name == "current")
-            print(f"PASS refusal server=current client={client_name}", flush=True)
+        # A server from before refusals ignores the retiring argument and
+        # serves; a client from before refusals sees the connection close.
+        for server_name, server in binaries.items():
+            if not can_retire(trees[server_name]):
+                continue
+            for client_name, client in binaries.items():
+                refusal(server, client, reads_refusal=reads_refusals(trees[client_name]))
+                print(f"PASS refusal server={server_name} client={client_name}", flush=True)
 
 
 if __name__ == "__main__":

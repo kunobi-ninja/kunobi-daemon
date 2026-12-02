@@ -18,8 +18,9 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 //!
-//! Windows names a pipe after the path, which has no such limit, so every check
-//! passes there.
+//! On Windows a local endpoint is a named pipe in its own namespace, not a file
+//! in a directory, and nothing here constrains it: every check passes there.
+//! Name the pipe with `local::pipe_name::for_current_user` instead.
 use std::{
     io,
     path::{Path, PathBuf},
