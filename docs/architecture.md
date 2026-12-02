@@ -185,7 +185,10 @@ selects an unverified candidate or automatically kills admitted work.
   or execute an explicit recovery policy; do not pretend A is still serving.
 - At selection, the adapter performs one atomic publication. It must not
   await after publication or conflate a failed convenience-copy update with failed
-  selection. Cancellation cannot roll back an application operation.
+  selection. Cancellation cannot roll back an application operation. A durable
+  publication can fail after the record is visible; `record_published` is true
+  for that error. The selection has then happened: return `Done` and report the
+  durability failure separately.
 - After selection, B is authoritative. A failed or pending retirement cannot
   authorize killing A while it holds obligations, selecting A again, or replaying
   requests whose outcomes are unknown. `Failure::committed` identifies this boundary.
@@ -344,7 +347,10 @@ the lower-level atomic-write primitive for callers already holding shared owners
 are the original behaviour. A durable publication syncs the directory after the
 rename on Unix. Windows has no directory sync, so the record is flushed again
 after the rename, through the publisher's own handle: reopening it by name could
-find it missing while another publisher renames. `replace_if` and `remove_if` read the record and decide under
+find it missing while another publisher renames. An error from that step comes
+after the record is visible. It wraps `NotDurable`, keeps the failure's kind,
+and `record_published` is true for it; every earlier error leaves the old record
+in place. `replace_if` and `remove_if` read the record and decide under
 the slot lock, and `read` refuses anything but a regular file within the limit.
 On Windows no rename replaces a name atomically for an open running at the same
 time: the open can be refused, or find the name missing while a slow rename is
