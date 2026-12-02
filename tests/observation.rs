@@ -6,7 +6,7 @@ use kunobi_daemon::{
 use std::{
     io::{self, Read, Write},
     sync::{Arc, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[test]
@@ -132,6 +132,58 @@ fn event_backpressure_does_not_block_io_and_eof_is_reported_once() {
     assert_eq!(observations.take_events()[0].event, Event::Disconnected);
 }
 
+/// Reads one byte and, while the call is in progress, records how long the
+/// read direction has been busy next to how long ago the caller began the call.
+struct BusyProbe {
+    observations: Arc<Observations>,
+    began: Instant,
+    seen: Vec<(Option<Duration>, Duration)>,
+}
+impl Read for BusyProbe {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let busy_for = self.observations.snapshot().read.busy_for;
+        self.seen.push((busy_for, self.began.elapsed()));
+        bytes[0] = 1;
+        Ok(1)
+    }
+}
+
+#[test]
+fn busy_and_progress_times_start_at_the_call_not_at_construction() {
+    // Long enough that time since construction exceeds the time one call takes.
+    const IDLE: Duration = Duration::from_millis(50);
+    let observations = Arc::new(Observations::new(0));
+    let constructed = Instant::now();
+    let mut io = ObservedIo::new(
+        BusyProbe {
+            observations: Arc::clone(&observations),
+            began: constructed,
+            seen: Vec::new(),
+        },
+        Arc::clone(&observations),
+    );
+    for _ in 0..2 {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "The test needs an idle period before each busy one."
+        )]
+        std::thread::sleep(IDLE);
+        let began = Instant::now();
+        io.inner_mut().began = began;
+        assert_eq!(io.read(&mut [0]).unwrap(), 1);
+        let since_progress = observations.snapshot().read.since_progress.unwrap();
+        assert!(since_progress <= began.elapsed());
+    }
+    for (busy_for, since_call) in &io.inner_mut().seen {
+        let busy_for = busy_for.expect("a read is in progress");
+        assert!(
+            busy_for <= *since_call,
+            "busy for {busy_for:?}, but the call began {since_call:?} ago"
+        );
+    }
+    assert_eq!(io.inner_mut().seen.len(), 2);
+}
+
 #[cfg(feature = "async")]
 #[tokio::test(start_paused = true)]
 async fn drain_observations_survive_a_long_operation_and_timeout() {
@@ -202,6 +254,105 @@ async fn async_pending_io_and_cancellation_remain_observable_until_transport_dro
     drop(client);
     assert_eq!(observations.snapshot().read.pending, 0);
     assert_eq!(observations.snapshot().connections, 0);
+}
+
+#[cfg(feature = "wire-async")]
+#[tokio::test]
+async fn async_reads_count_new_bytes_only_and_report_the_close_once() {
+    use kunobi_daemon::observation::AsyncObservedIo;
+    use std::{future::poll_fn, pin::Pin};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    type Observed = AsyncObservedIo<io::Cursor<Vec<u8>>>;
+    async fn read(io: &mut Observed, buf: &mut ReadBuf<'_>) {
+        poll_fn(|cx| Pin::new(&mut *io).poll_read(cx, buf))
+            .await
+            .unwrap();
+    }
+    let observations = Arc::new(Observations::new(8));
+    let events = || -> Vec<Event> {
+        observations
+            .take_events()
+            .into_iter()
+            .map(|timed| timed.event)
+            .collect()
+    };
+    let mut io = AsyncObservedIo::new(io::Cursor::new(b"abc".to_vec()), Arc::clone(&observations));
+    assert_eq!(events(), [Event::Connected]);
+    // A read with no room is not a close.
+    read(&mut io, &mut ReadBuf::new(&mut [])).await;
+    assert_eq!(events(), []);
+    // Bytes already in the caller's buffer are not counted again, and a
+    // read that moved bytes is not a close.
+    let mut storage = [0; 8];
+    let mut buf = ReadBuf::new(&mut storage);
+    buf.put_slice(b"xy");
+    read(&mut io, &mut buf).await;
+    assert_eq!(buf.filled(), b"xyabc");
+    assert_eq!(observations.snapshot().read.bytes, 3);
+    assert_eq!(events(), []);
+    // The end of input, read into a partly filled buffer, is one close.
+    read(&mut io, &mut buf).await;
+    read(&mut io, &mut buf).await;
+    assert_eq!(buf.filled(), b"xyabc");
+    assert_eq!(observations.snapshot().read.bytes, 3);
+    assert_eq!(events(), [Event::ReadClosed]);
+}
+
+#[cfg(feature = "wire-async")]
+#[tokio::test]
+async fn async_flush_and_shutdown_reach_the_transport_and_count_its_failures() {
+    use kunobi_daemon::observation::{AsyncObservedIo, Direction};
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
+    /// Accepts writes and fails every flush and shutdown.
+    struct Failing;
+    impl AsyncWrite for Failing {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+        }
+    }
+    let observations = Arc::new(Observations::new(8));
+    let mut io = AsyncObservedIo::new(Failing, Arc::clone(&observations));
+    let flushed = io.flush().await.unwrap_err();
+    assert_eq!(flushed.kind(), io::ErrorKind::BrokenPipe);
+    let shut = io.shutdown().await.unwrap_err();
+    assert_eq!(shut.kind(), io::ErrorKind::ConnectionReset);
+    let snapshot = observations.snapshot().write;
+    assert_eq!(snapshot.errors, 2);
+    assert_eq!(snapshot.pending, 0);
+    let failures: Vec<Event> = observations
+        .take_events()
+        .into_iter()
+        .map(|timed| timed.event)
+        .filter(|event| matches!(event, Event::IoFailed { .. }))
+        .collect();
+    assert_eq!(
+        failures,
+        [
+            Event::IoFailed {
+                direction: Direction::Write,
+                kind: io::ErrorKind::BrokenPipe,
+            },
+            Event::IoFailed {
+                direction: Direction::Write,
+                kind: io::ErrorKind::ConnectionReset,
+            },
+        ]
+    );
 }
 
 /// Admission and observation counters against plain models, over generated

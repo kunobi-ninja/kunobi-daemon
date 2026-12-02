@@ -163,7 +163,7 @@ impl Observations {
                 since_progress: (last != 0).then(|| {
                     self.started
                         .elapsed()
-                        .saturating_sub(Duration::from_nanos(last - 1))
+                        .saturating_sub(Duration::from_nanos(last))
                 }),
                 errors: p.errors.load(Ordering::Relaxed),
             }
@@ -200,12 +200,14 @@ impl Observations {
         }
         let p = self.progress(direction);
         p.bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        // Zero means no transfer yet, so a transfer in the first nanosecond
+        // is recorded at the second.
         let elapsed = self
             .started
             .elapsed()
             .as_nanos()
-            .min(u128::from(u64::MAX - 1)) as u64;
-        p.last_progress.fetch_max(elapsed + 1, Ordering::Relaxed);
+            .clamp(1, u128::from(u64::MAX)) as u64;
+        p.last_progress.fetch_max(elapsed, Ordering::Relaxed);
     }
     fn failed(&self, direction: Direction, error: &io::Error) {
         if matches!(
