@@ -351,6 +351,25 @@ mod tests {
     use std::io::Write;
     use std::time::Duration;
 
+    /// Wait until no process holds the socket at `path` bound. A child
+    /// that another test thread forks keeps a copy of a close-on-exec
+    /// listener until it execs, so a listener dropped here can stay bound
+    /// briefly.
+    fn wait_until_unbound(path: &Path) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while socket_is_bound(path).unwrap() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "socket stayed bound after its listener closed"
+            );
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Nothing signals when another process closes its copy of a socket; the deadline bounds the poll."
+            )]
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn temp_dir(name: &str) -> std::path::PathBuf {
         let mut p = std::env::temp_dir();
         p.push(format!("daemon-single-{}-{name}", std::process::id()));
@@ -892,6 +911,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&sock).unwrap().ino(), before);
 
         drop(bound);
+        wait_until_unbound(&sock);
         assert!(matches!(acquire(&sock).unwrap(), Bound::Won(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -904,7 +924,7 @@ mod tests {
         let listener = crate::spawn_lock::without_spawns(|| UnixListener::bind(&sock)).unwrap();
         assert!(socket_is_bound(&sock).unwrap());
         drop(listener);
-        assert!(!socket_is_bound(&sock).unwrap());
+        wait_until_unbound(&sock);
         std::fs::remove_file(&sock).unwrap();
         // Anything else is an error, not a verdict.
         assert_eq!(
