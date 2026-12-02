@@ -518,10 +518,7 @@ fn the_longest_budgets_do_not_overflow_their_deadlines() {
     let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
         .unwrap()
         .unwrap();
-    let longest = Budgets {
-        setup: Duration::MAX,
-        drain: Some(Duration::MAX),
-    };
+    let longest = Budgets::new(Duration::MAX, Some(Duration::MAX));
     let years = Duration::from_secs(20 * 365 * 24 * 3600);
     for (mode, last) in [
         (Mode::Overlap, Step::Retire),
@@ -547,10 +544,7 @@ async fn the_longest_budgets_do_not_overflow_async_deadlines() {
     let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
         .unwrap()
         .unwrap();
-    let longest = Budgets {
-        setup: Duration::MAX,
-        drain: Some(Duration::MAX),
-    };
+    let longest = Budgets::new(Duration::MAX, Some(Duration::MAX));
     let years = Duration::from_secs(20 * 365 * 24 * 3600);
     for (mode, last) in [
         (Mode::Overlap, Step::Retire),
