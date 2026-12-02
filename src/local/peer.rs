@@ -14,7 +14,10 @@
 //! captured when the peer connected, listened or created the socket pair.
 //! macOS reports the user captured then but the PID of the socket's most recent
 //! owner, so after a descriptor is passed or inherited the two can describe
-//! different processes.
+//! different processes. FreeBSD, NetBSD and OpenBSD report the user and PID
+//! captured at connect or listen; FreeBSD before 13 and DragonFly report no
+//! PID. On other Unix systems reading credentials fails with
+//! [`io::ErrorKind::Unsupported`].
 //!
 //! On Windows, a server sees its client's PID and a client sees the server's,
 //! reported as `pid`. A server reads its client's user from the connection

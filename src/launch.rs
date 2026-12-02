@@ -79,8 +79,10 @@ pub struct SpawnWait {
 
 /// Spawn `command` with OS spawn hygiene. Stdio, argv and env stay as set.
 ///
-/// On Unix this restores SIGCHLD around `Command::spawn` so a failed exec
-/// still returns an error instead of panicking, then reap-ignores again.
+/// On Unix, in a process that ignores SIGCHLD or set `SA_NOCLDWAIT`, this
+/// sets SIGCHLD's default action around `Command::spawn` so a failed exec
+/// still returns an error instead of panicking, then reinstalls the exact
+/// previous action. Any other SIGCHLD action is left alone.
 /// On Windows this suppresses inherit on the caller's standard handles for
 /// the spawn, then restores them.
 pub fn spawn(command: &mut Command) -> io::Result<Child> {
