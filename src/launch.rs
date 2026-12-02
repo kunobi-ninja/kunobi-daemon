@@ -57,6 +57,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 use crate::local::ProcessHandle;
@@ -294,9 +295,9 @@ impl DaemonCommand {
             command.stdout(unix_stdio(&self.stdout)?);
             command.stderr(unix_stdio(&self.stderr)?);
             let readiness = if self.readiness {
-                let (reader, child_end) = crate::local::unix::ready_pipe()?;
+                let (reader, stop, child_end) = crate::local::unix::ready_pipe()?;
                 command.env(ENV, child_end.as_raw_fd().to_string());
-                Some((Channel::start(reader)?, child_end))
+                Some((Channel::start(reader, move || drop(stop))?, child_end))
             } else {
                 command.env_remove(ENV);
                 None
@@ -306,12 +307,14 @@ impl DaemonCommand {
                 .map(|(_, child_end)| child_end.as_raw_fd());
             let (inner, exit) =
                 crate::local::unix::spawn_in_new_session_watched(&mut command, keep)?;
+            let inner = Arc::new(Mutex::new(crate::candidate::Reaped::new(inner)));
             // Dropping this copy of the daemon's end leaves the daemon the
             // only writer, so its exit ends the channel.
+            let readiness = readiness.map(|(channel, _child_end)| watching(channel, &inner));
             Ok(DaemonChild {
-                inner: crate::candidate::Reaped::new(inner),
+                inner,
                 exit,
-                readiness: readiness.map(|(channel, _child_end)| channel),
+                readiness,
             })
         }
         #[cfg(windows)]
@@ -336,7 +339,9 @@ impl DaemonCommand {
                 let (pipe_name, pipe) = ready::create()?;
                 env.push(WideChange::Set(name, pipe_name.encode_utf16().collect()));
                 let (started, process) = std::sync::mpsc::channel();
-                let channel = Channel::start(ready::Reader::new(pipe, process))?;
+                let reader = ready::Reader::new(pipe, process)?;
+                let stop = reader.stop()?;
+                let channel = Channel::start(reader, move || drop(stop))?;
                 Some((channel, started))
             } else {
                 env.push(WideChange::Remove(name));
@@ -372,11 +377,14 @@ impl DaemonCommand {
                 Ok((exit, readiness))
             })();
             match handles {
-                Ok((exit, readiness)) => Ok(DaemonChild {
-                    inner,
-                    exit,
-                    readiness,
-                }),
+                Ok((exit, readiness)) => {
+                    let inner = Arc::new(Mutex::new(inner));
+                    Ok(DaemonChild {
+                        readiness: readiness.map(|channel| watching(channel, &inner)),
+                        inner,
+                        exit,
+                    })
+                }
                 Err(error) => {
                     let _ = inner.kill();
                     Err(error)
@@ -409,6 +417,29 @@ impl From<&Command> for DaemonCommand {
     }
 }
 
+/// `channel`, asking `child` whether it failed once the channel ends.
+fn watching(mut channel: Channel, child: &Arc<Mutex<ChildProcess>>) -> Channel {
+    let child = Arc::clone(child);
+    channel.watch_exit(move || exited_with_failure(&child));
+    channel
+}
+
+/// Whether `child` exited with a nonzero code or of a signal. False while it
+/// runs, while another thread waits for it, and once the kernel has
+/// discarded its status in a process that ignores SIGCHLD.
+fn exited_with_failure(child: &Mutex<ChildProcess>) -> bool {
+    let mut child = match child.try_lock() {
+        Ok(child) => child,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(TryLockError::WouldBlock) => return false,
+    };
+    child
+        .try_wait()
+        .ok()
+        .flatten()
+        .is_some_and(|status| !status.success())
+}
+
 #[cfg(unix)]
 fn unix_stdio(target: &DaemonOutput) -> io::Result<Stdio> {
     Ok(match target {
@@ -424,19 +455,30 @@ fn unix_stdio(target: &DaemonOutput) -> io::Result<Stdio> {
 /// gives up on it leaves no zombie: at once if it has exited, otherwise by a
 /// thread that waits for it while it runs. That thread is best effort: if it
 /// cannot be created, a running daemon becomes a zombie when it exits, as
-/// before. [`Candidate::from`](crate::Candidate)
+/// before. Its readiness channel asks the daemon for its exit status, so
+/// while the channel is kept the reap waits for the channel to be dropped
+/// too. [`Candidate::from`](crate::Candidate)
 /// takes it as a candidate that is stopped unless selected.
 ///
 /// Its [`ProcessHandle`] is opened at spawn, before anything can reap the
 /// daemon, so it follows the daemon even in a process that ignores SIGCHLD.
 #[derive(Debug)]
 pub struct DaemonChild {
-    #[cfg(unix)]
-    inner: crate::candidate::Reaped,
-    #[cfg(windows)]
-    inner: crate::local::windows_spawn::WindowsChild,
+    /// Shared with the readiness channel, which asks it for the exit status.
+    inner: Arc<Mutex<ChildProcess>>,
     exit: ProcessHandle,
     readiness: Option<Channel>,
+}
+
+#[cfg(unix)]
+type ChildProcess = crate::candidate::Reaped;
+#[cfg(windows)]
+type ChildProcess = crate::local::windows_spawn::WindowsChild;
+
+/// The daemon's process. A thread that panicked holding it left nothing half
+/// done: every use is a single call.
+fn lock(child: &Mutex<ChildProcess>) -> MutexGuard<'_, ChildProcess> {
+    child.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// How [`DaemonChild::wait_until_live`] ended.
@@ -458,7 +500,7 @@ pub enum Startup {
 impl DaemonChild {
     /// The daemon's process ID.
     pub fn id(&self) -> crate::ProcessId {
-        crate::ProcessId::new(self.inner.id()).expect("spawned daemon has a nonzero PID")
+        self.exit.pid()
     }
 
     /// The launcher's end of the readiness channel, the first time it is
@@ -483,13 +525,13 @@ impl DaemonChild {
         }
         #[cfg(windows)]
         {
-            self.inner.in_callers_job()
+            lock(&self.inner).in_callers_job()
         }
     }
 
     /// The exit status if the daemon has exited, without blocking.
     pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
-        self.inner.try_wait()
+        lock(&self.inner).try_wait()
     }
 
     /// Block until the daemon exits.
@@ -497,7 +539,7 @@ impl DaemonChild {
     /// In a process that ignores SIGCHLD this fails once the daemon has
     /// exited, because the kernel discards the status.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.inner.wait()
+        lock(&self.inner).wait()
     }
 
     /// Block until the daemon exits or `deadline` passes: its exit status,
@@ -508,7 +550,7 @@ impl DaemonChild {
     /// exit. [`Self::exits_by`] still reports the exit there.
     pub fn wait_until(&mut self, deadline: Instant) -> io::Result<Option<ExitStatus>> {
         if self.exits_by(deadline)? {
-            self.inner.wait().map(Some)
+            self.wait().map(Some)
         } else {
             Ok(None)
         }
@@ -524,7 +566,11 @@ impl DaemonChild {
     /// instead, which reaps it and keeps its status: see
     /// [`crate::local::ProcessHandle`]'s fallback.
     pub fn exits_by(&mut self, deadline: Instant) -> io::Result<bool> {
-        crate::local::wait_child(|| self.inner.try_wait(), Some(&mut self.exit), deadline)
+        crate::local::wait_child(
+            || lock(&self.inner).try_wait(),
+            Some(&mut self.exit),
+            deadline,
+        )
     }
 
     /// The handle that follows the daemon's exit, opened at spawn: its PID,
@@ -554,7 +600,7 @@ impl DaemonChild {
     /// only this wait. On Unix it needs a runtime with I/O enabled.
     #[cfg(feature = "async")]
     pub async fn exited(&mut self) -> io::Result<()> {
-        crate::local::child_exited(|| self.inner.try_wait(), Some(&mut self.exit)).await
+        crate::local::child_exited(|| lock(&self.inner).try_wait(), Some(&mut self.exit)).await
     }
 
     /// Probe with `is_live` until it succeeds, the daemon fails, or
@@ -616,7 +662,7 @@ impl DaemonChild {
         // collected. An error (ECHILD) means the kernel reaped the daemon.
         let _ = crate::backoff::poll(
             || {
-                status = self.inner.try_wait()?;
+                status = self.try_wait()?;
                 Ok(status.is_some())
             },
             Some(deadline),
@@ -637,11 +683,11 @@ impl DaemonChild {
     pub fn kill(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         {
-            crate::local::kill_child(|| self.inner.kill(), Some(&mut self.exit))
+            crate::local::kill_child(|| lock(&self.inner).kill(), Some(&mut self.exit))
         }
         #[cfg(windows)]
         {
-            self.inner.kill()
+            lock(&self.inner).kill()
         }
     }
 }
@@ -1254,6 +1300,25 @@ mod tests {
         assert_eq!(outcome, Startup::Exited);
         assert!(Instant::now() >= deadline);
 
+        // A failed exit whose status the kernel discarded does not end a
+        // selection on the daemon's readiness channel: it may have lost the
+        // bind election, so the probes go on until a winner answers.
+        let mut command = DaemonCommand::new("/bin/sh");
+        command.args(["-c", "exit 3"]).readiness_channel();
+        let mut child = command.spawn().unwrap();
+        let channel = child.take_readiness().unwrap();
+        assert!(child.exits_by(Instant::now() + SILENCE).unwrap());
+        assert!(reaped_soon(child.id()));
+        let winner = Winner {
+            probes: 0,
+            answers: 3,
+        };
+        let mut signaled = Signaled::new(winner, channel, SILENCE);
+        assert_eq!(
+            await_selection(SELECTION, &mut signaled),
+            Ok(Selection::Current(3))
+        );
+
         // An unselected candidate that already exited is dropped without a
         // signal or a hang, whichever way it was started.
         let mut candidate = crate::Candidate::from(exits("0"));
@@ -1414,7 +1479,10 @@ mod tests {
 
     // ── Readiness channel ───────────────────────────────────────────
 
-    use crate::readiness::channel::{NotReady, Notifier};
+    use crate::readiness::channel::{NotReady, Notifier, Signaled, SignaledError};
+    #[cfg(feature = "async")]
+    use crate::selection::{AsyncEvidence, await_selection_async};
+    use crate::selection::{Budget, Evidence, Selection, await_selection};
 
     /// Long enough never to pass in a test that expects an answer first.
     const SILENCE: Duration = Duration::from_secs(60);
@@ -1455,6 +1523,10 @@ mod tests {
                 }
             }
             (Some("exit-before-ready"), Ok(Some(_notifier))) => "exiting".to_owned(),
+            (Some("fail-before-ready"), Ok(Some(_notifier))) => {
+                std::fs::write(out, "failing").unwrap();
+                std::process::exit(3);
+            }
             (Some("no-channel"), Ok(None)) => "no channel".to_owned(),
             (mode, taken) => format!("unexpected: {mode:?} {taken:?}"),
         };
@@ -1498,6 +1570,9 @@ mod tests {
     #[test]
     fn kill_stops_a_running_daemon() {
         let mut child = silent_daemon().spawn().unwrap();
+        // Unix has no job objects to leave the daemon in.
+        #[cfg(unix)]
+        assert!(!child.in_callers_job());
         child.kill().unwrap();
         // Bounded, so a kill that sent nothing fails instead of waiting for
         // the daemon's own 30 seconds.
@@ -1606,6 +1681,153 @@ mod tests {
         child.wait().unwrap();
         // The launcher kept no copy of the daemon's end, so the kill ends it.
         assert_eq!(channel.wait(SILENCE), Err(NotReady::Died));
+    }
+
+    #[test]
+    fn dropping_the_channel_of_a_silent_daemon_ends_its_reader_at_once() {
+        // The daemon runs and says nothing. The reader used to wait for its
+        // next message or its exit, so every abandoned launch left a thread
+        // and the pipe behind for as long as the daemon ran.
+        let mut child = silent_daemon().readiness_channel().spawn().unwrap();
+        let mut channel = child.take_readiness().unwrap();
+        let reading = channel.reader_thread();
+        drop(channel);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = reading.join();
+            let _ = done.send(());
+        });
+        let ended = finished.recv_timeout(Duration::from_secs(10)).is_ok();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ended, "the reader outlived its channel");
+    }
+
+    /// Evidence for a daemon another launcher started: no probe reaches it
+    /// before the `answers`th.
+    struct Winner {
+        probes: usize,
+        answers: usize,
+    }
+
+    impl Evidence for Winner {
+        type Proof = usize;
+        type Error = Infallible;
+        fn committed(&mut self) -> Result<bool, Infallible> {
+            Ok(false)
+        }
+        fn probe(&mut self, _: Instant) -> Result<Option<usize>, Infallible> {
+            self.probes += 1;
+            Ok((self.probes >= self.answers).then_some(self.probes))
+        }
+    }
+
+    #[cfg(feature = "async")]
+    impl AsyncEvidence for Winner {
+        type Proof = usize;
+        type Error = Infallible;
+        async fn committed(&mut self) -> Result<bool, Infallible> {
+            Ok(false)
+        }
+        async fn probe(&mut self) -> Result<Option<usize>, Infallible> {
+            self.probes += 1;
+            Ok((self.probes >= self.answers).then_some(self.probes))
+        }
+    }
+
+    const SELECTION: Budget = Budget {
+        commit: SILENCE,
+        proof: Duration::ZERO,
+    };
+
+    /// A daemon with a readiness channel that exits before it is ready, in
+    /// `mode`, wrapped for selection with evidence that a winner answers on
+    /// the third probe. The channel's end and the exit status are both in
+    /// before the selection starts.
+    fn exited_before_ready(mode: &str, out: &Path) -> (DaemonChild, Signaled<Winner>) {
+        let mut child = readiness_helper_daemon(mode, out)
+            .readiness_channel()
+            .spawn()
+            .unwrap();
+        let mut channel = child.take_readiness().unwrap();
+        assert_eq!(channel.wait(SILENCE), Err(NotReady::Died));
+        child.wait().unwrap();
+        let winner = Winner {
+            probes: 0,
+            answers: 3,
+        };
+        (child, Signaled::new(winner, channel, SILENCE))
+    }
+
+    #[test]
+    fn a_daemon_that_exits_cleanly_before_the_winner_serves_is_not_a_failed_selection() {
+        // A daemon that lost the bind election exits with code zero, and the
+        // winner may serve only after that. Its dead channel used to end the
+        // selection with Died at the first probe that missed the winner.
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report");
+        let (mut child, mut signaled) = exited_before_ready("exit-before-ready", &out);
+        assert_eq!(
+            await_selection(SELECTION, &mut signaled),
+            Ok(Selection::Current(3))
+        );
+        assert!(child.wait().unwrap().success());
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "exiting");
+    }
+
+    #[test]
+    fn a_daemon_that_fails_before_ready_ends_the_selection_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report");
+        let (mut child, mut signaled) = exited_before_ready("fail-before-ready", &out);
+        assert_eq!(
+            await_selection(SELECTION, &mut signaled),
+            Err(SignaledError::NotReady(NotReady::Died))
+        );
+        assert_eq!(signaled.into_parts().0.probes, 1);
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "failing");
+
+        // Not waited for: the channel may end before the status is there,
+        // and the round that finds it ends the wait, long before the budget.
+        let mut child = readiness_helper_daemon("fail-before-ready", &out)
+            .readiness_channel()
+            .spawn()
+            .unwrap();
+        let channel = child.take_readiness().unwrap();
+        let never = Winner {
+            probes: 0,
+            answers: usize::MAX,
+        };
+        let mut signaled = Signaled::new(never, channel, SILENCE);
+        let started = Instant::now();
+        assert_eq!(
+            await_selection(SELECTION, &mut signaled),
+            Err(SignaledError::NotReady(NotReady::Died))
+        );
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    #[cfg(feature = "async")]
+    #[tokio::test]
+    async fn an_awaited_selection_outlasts_a_clean_exit_but_not_a_failed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("report");
+        let (mut child, mut signaled) = exited_before_ready("exit-before-ready", &out);
+        assert_eq!(
+            await_selection_async(SELECTION, &mut signaled).await,
+            Ok(Selection::Current(3))
+        );
+        assert!(child.wait().unwrap().success());
+
+        let (mut child, mut signaled) = exited_before_ready("fail-before-ready", &out);
+        assert_eq!(
+            await_selection_async(SELECTION, &mut signaled).await,
+            Err(SignaledError::NotReady(NotReady::Died))
+        );
+        assert_eq!(signaled.into_parts().0.probes, 1);
+        assert_eq!(child.wait().unwrap().code(), Some(3));
     }
 
     #[test]

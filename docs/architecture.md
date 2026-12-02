@@ -147,10 +147,14 @@ dropped before selection; take the channel before converting. A dropped
 `launch::DaemonChild` keeps running and, on Unix, is reaped once it exits.
 
 `readiness::channel::Signaled` is one: before the daemon says it
-is ready, a round starts on the channel's news. A dead or silent channel ends
-the wait only when that round's probe also fails and the record does not name
-the candidate, so a probe that reaches another instance still reports it
-current, and a committed candidate is still reported `Committed`.
+is ready, a round starts on the channel's news. A silent or malformed channel
+ends the wait only when that round's probe also fails and the record does not
+name the candidate, so a probe that reaches another instance still reports it
+current, and a committed candidate is still reported `Committed`. A dead
+channel ends it the same way only if the daemon exited with a nonzero code or
+a signal. The loser of the bind election exits with code zero, possibly before
+the winner serves, so after a clean exit, or a status discarded because
+SIGCHLD is ignored, the probes go on until the budget runs out.
 
 `Lifecycle` owns one irreversible admission gate. Acquire a request guard at the
 application's operation boundary and keep it until the reply has been delivered or

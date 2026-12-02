@@ -62,6 +62,9 @@ exclude_re = [
     # Built only without the `local` feature, and mutants are tested with all
     # features. The `--no-default-features` test runs still exercise them.
     '^src/warmup\.rs:.*\b(polled_exit_by|pid_kill|unwatched)\b',
+    # On Unix the method returns false, so this mutant changes nothing there.
+    # The Windows job tests the Windows branch.
+    '^src/launch\.rs:.*replace DaemonChild::in_callers_job -> bool with false',
     # O_NOFOLLOW and O_NONBLOCK share no bits, so `^` gives the same flags as
     # `|`. The `&` mutant stays in scope.
     '^src/publication\.rs:.*replace \| with \^ in read_regular',

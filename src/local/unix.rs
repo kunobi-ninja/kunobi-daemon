@@ -568,8 +568,9 @@ fn checked(result: libc::c_int) -> io::Result<libc::c_int> {
     }
 }
 
-/// A readiness channel: the launcher's end, and the daemon's end as a
-/// close-on-exec descriptor above stderr.
+/// A readiness channel: the launcher's end, the writer whose drop stops a
+/// read of it, and the daemon's end as a close-on-exec descriptor above
+/// stderr.
 ///
 /// The daemon's end is moved to 3 or above, because a child's standard
 /// streams are set up before the descriptor sweep and would replace a channel
@@ -588,16 +589,63 @@ fn checked(result: libc::c_int) -> io::Result<libc::c_int> {
 /// still capture it. A process that spawns another way while it may be
 /// launching a daemon should have each child close, or mark close-on-exec,
 /// every descriptor above stderr before it execs.
+///
+/// The stop pipe is made at the same time, for the same reason: a child that
+/// inherited its write end would keep a dropped channel's reader waiting.
 #[cfg(feature = "launch")]
-pub(crate) fn ready_pipe() -> io::Result<(std::io::PipeReader, std::os::fd::OwnedFd)> {
+pub(crate) fn ready_pipe() -> io::Result<(ReadyReader, std::io::PipeWriter, std::os::fd::OwnedFd)> {
     use std::os::fd::{FromRawFd, OwnedFd};
-    let (reader, writer) = crate::spawn_lock::without_spawns(std::io::pipe)?;
+    let ((reader, writer), (wake, stop)) = crate::spawn_lock::without_spawns(|| {
+        Ok::<_, io::Error>((std::io::pipe()?, std::io::pipe()?))
+    })?;
     let writer = OwnedFd::from(writer);
     // SAFETY: F_DUPFD_CLOEXEC only duplicates this process's open `writer`
     // onto the lowest free number from 3 up, close-on-exec in the same step.
     let raised = checked(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) })?;
     // SAFETY: fcntl returned a new open descriptor that nothing else owns.
-    Ok((reader, unsafe { OwnedFd::from_raw_fd(raised) }))
+    let daemon_end = unsafe { OwnedFd::from_raw_fd(raised) };
+    Ok((ReadyReader { pipe: reader, wake }, stop, daemon_end))
+}
+
+/// The launcher's end of a readiness pipe.
+///
+/// A read waits for the pipe and for the stop pipe [`ready_pipe`] returns
+/// with it. Dropping that pipe's writer makes a waiting or later read fail,
+/// so the thread reading a dropped channel ends at once instead of at the
+/// daemon's next message or exit.
+#[cfg(feature = "launch")]
+#[derive(Debug)]
+pub(crate) struct ReadyReader {
+    pipe: std::io::PipeReader,
+    wake: std::io::PipeReader,
+}
+
+#[cfg(feature = "launch")]
+impl Read for ReadyReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let mut fds = [
+            libc::pollfd {
+                fd: self.pipe.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.wake.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` is a valid array of two pollfd entries for both open
+        // descriptors this reader owns; poll writes only their `revents`.
+        // An interrupted poll fails with EINTR, which the caller retries.
+        checked(unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) })?;
+        // Nothing is ever written to the stop pipe: any event on it is its
+        // writer closing.
+        if fds[1].revents != 0 {
+            return Err(io::Error::other("the readiness channel was dropped"));
+        }
+        self.pipe.read(buf)
+    }
 }
 
 /// Take over the daemon's end of a readiness channel, named by the decimal
@@ -1198,7 +1246,7 @@ mod tests {
     #[cfg(feature = "launch")]
     #[test]
     fn a_readiness_pipe_leaves_the_standard_streams_alone() {
-        let (_reader, child_end) = ready_pipe().unwrap();
+        let (_reader, _stop, child_end) = ready_pipe().unwrap();
         let fd = child_end.as_raw_fd();
         assert!(fd > 2, "{fd}");
         // SAFETY: F_GETFD only reads the descriptor's flags.
@@ -1208,6 +1256,30 @@ mod tests {
             0,
             "another child could inherit it"
         );
+    }
+
+    #[cfg(feature = "launch")]
+    #[test]
+    fn a_readiness_reader_reads_until_the_daemon_closes_or_the_stop_is_dropped() {
+        let (mut reader, _stop, child_end) = ready_pipe().unwrap();
+        let mut daemon = std::io::PipeWriter::from(child_end);
+        daemon.write_all(b"ready\n").unwrap();
+        drop(daemon);
+        let mut received = Vec::new();
+        reader.read_to_end(&mut received).unwrap();
+        assert_eq!(received, b"ready\n");
+
+        // The daemon holds its end and says nothing: only the stop can end
+        // this read.
+        let (mut reader, stop, child_end) = ready_pipe().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(reader.read(&mut [0u8; 8]).map_err(|error| error.kind()));
+        });
+        drop(stop);
+        let read = finished.recv_timeout(Duration::from_secs(20));
+        drop(child_end);
+        assert_eq!(read, Ok(Err(io::ErrorKind::Other)));
     }
 
     #[test]

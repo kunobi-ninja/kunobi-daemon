@@ -60,6 +60,7 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -278,8 +279,8 @@ struct Shared {
     changed: Condvar,
     #[cfg(feature = "async")]
     notify: tokio::sync::Notify,
-    /// Set when the launcher drops its [`Channel`]: the reader stops at its
-    /// next read and closes the launcher's end.
+    /// Set when the launcher drops its [`Channel`]: the reader stops, and
+    /// closes the launcher's end.
     closed: AtomicBool,
 }
 
@@ -356,23 +357,77 @@ fn read_messages(mut reader: impl Read, shared: &Shared) {
 ///
 /// A thread reads the channel from the moment the daemon starts, so the
 /// silence bound runs from then even before anyone waits. It stops at
-/// `ready`, at the end of the channel, at a malformed message, or at the
-/// first message after this handle is dropped; the daemon's next send then
-/// fails instead of blocking.
-#[derive(Debug)]
+/// `ready`, at the end of the channel, at a malformed message, or when this
+/// handle is dropped, even while the daemon runs and says nothing. The
+/// daemon's next send then fails instead of blocking.
 pub struct Channel {
     shared: Arc<Shared>,
+    /// Wakes the reader thread when this handle is dropped.
+    stop: Option<Box<dyn FnOnce() + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    /// Whether the daemon's process is known to have failed. See
+    /// [`Channel::exit_failed`].
+    failed: Option<Box<dyn Fn() -> bool + Send + Sync + UnwindSafe + RefUnwindSafe>>,
+    #[cfg(test)]
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl fmt::Debug for Channel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Channel")
+            .field("shared", &self.shared)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Channel {
-    /// Start reading the launcher's end of a channel.
-    pub(crate) fn start(reader: impl Read + Send + 'static) -> io::Result<Self> {
+    /// Start reading the launcher's end of a channel. `stop` makes a read
+    /// that waits on it return, so dropping the channel ends the thread.
+    pub(crate) fn start(
+        reader: impl Read + Send + 'static,
+        stop: impl FnOnce() + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+    ) -> io::Result<Self> {
         let shared = Arc::new(Shared::new());
         let reading = Arc::clone(&shared);
-        std::thread::Builder::new()
+        let _reader = std::thread::Builder::new()
             .name("kunobi-daemon-readiness".into())
             .spawn(move || read_messages(reader, &reading))?;
-        Ok(Self { shared })
+        Ok(Self {
+            shared,
+            stop: Some(Box::new(stop)),
+            failed: None,
+            #[cfg(test)]
+            reader: Some(_reader),
+        })
+    }
+
+    /// Ask `failed` whether the daemon's process failed, once its channel
+    /// has ended. It answers true only for an exit with a nonzero code or of
+    /// a signal.
+    pub(crate) fn watch_exit(
+        &mut self,
+        failed: impl Fn() -> bool + Send + Sync + UnwindSafe + RefUnwindSafe + 'static,
+    ) {
+        self.failed = Some(Box::new(failed));
+    }
+
+    /// The thread reading the channel, to see when it ends.
+    #[cfg(test)]
+    pub(crate) fn reader_thread(&mut self) -> std::thread::JoinHandle<()> {
+        self.reader.take().expect("the reader thread is taken once")
+    }
+
+    /// Whether the daemon's process is known to have failed. A channel with
+    /// no process to ask has only its own end to go by, which counts as a
+    /// failure.
+    fn exit_failed(&self) -> bool {
+        self.failed.as_ref().is_none_or(|failed| failed())
+    }
+
+    /// Whether `reason` ends a [`Signaled`] wait whose probe failed. The end
+    /// of the channel does so only when the daemon failed: one that lost the
+    /// bind election exits cleanly, maybe before the winner serves.
+    fn ends_the_wait(&self, reason: NotReady) -> bool {
+        reason != NotReady::Died || self.exit_failed()
     }
 
     /// Block until the daemon says it is ready, its channel ends, or
@@ -509,6 +564,9 @@ impl Channel {
 impl Drop for Channel {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::Release);
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
     }
 }
 
@@ -579,21 +637,28 @@ impl Notifier {
 /// - After `ready`, or once the channel has failed, the wrapped evidence's own
 ///   wait paces the rounds.
 /// - A probe still decides. When one does not prove the daemon and the
-///   channel has died, turned malformed or stayed silent past the bound, the
-///   probe reads the selection again. If the selection does not name the
-///   daemon, the probe fails with [`SignaledError::NotReady`], which ends the
-///   wait at once instead of at the budget.
+///   channel has turned malformed or stayed silent past the bound, or has
+///   ended and the daemon failed, the probe reads the selection again. If the
+///   selection does not name the daemon, the probe fails with
+///   [`SignaledError::NotReady`], which ends the wait at once instead of at
+///   the budget.
+///
+/// The daemon failed when it exited with a nonzero code or of a signal. A
+/// daemon that lost the bind election to another one exits with code zero,
+/// and can do so before the winner serves. So once the channel has ended, an
+/// exit with code zero, an exit whose status the OS discarded (in a process
+/// that ignores SIGCHLD), or a daemon that closed its end and still runs does
+/// not end the wait: the probes go on, paced by the wrapped evidence, until
+/// one proves a daemon or the selection's budget runs out. A failed exit is
+/// sometimes seen a moment after the channel's end; it then ends the wait
+/// one round later.
 ///
 /// A fresh proof wins over a dead channel: when another instance won the
 /// endpoint and the daemon this launcher started exited, a probe that reaches
 /// the winner still reports it current. A committed selection wins too: the
 /// probe then reports no proof instead of failing, so the wait ends in
 /// [`Selection::Committed`](crate::selection::Selection::Committed) at the
-/// proof budget and the selected daemon is not treated as failed. The losing
-/// daemon can exit before the winner serves, though, and a probe that fails
-/// then ends the wait with [`NotReady::Died`]. Where launchers race for the
-/// endpoint, treat that error as a reason to probe again, not as proof that
-/// nothing serves.
+/// proof budget and the selected daemon is not treated as failed.
 ///
 /// The selection's commit budget still bounds the total wait. With a channel
 /// it can be generous; the silence bound catches a daemon that stopped
@@ -632,7 +697,8 @@ pub enum SignaledError<E> {
     /// The wrapped evidence failed.
     Evidence(E),
     /// No fresh probe proved the daemon, the selection does not name it, and
-    /// its channel says it will not become ready.
+    /// its channel says it will not become ready: the channel turned
+    /// malformed or silent, or it ended and the daemon failed.
     NotReady(NotReady),
 }
 
@@ -675,6 +741,9 @@ impl<E: Evidence> Evidence for Signaled<E> {
         let Some(reason) = self.channel.failure(self.silence) else {
             return Ok(None);
         };
+        if !self.channel.ends_the_wait(reason) {
+            return Ok(None);
+        }
         // The selection may have named the daemon while the probe ran.
         if self.evidence.committed().map_err(SignaledError::Evidence)? {
             return Ok(None);
@@ -726,6 +795,9 @@ where
         let Some(reason) = self.channel.failure(self.silence) else {
             return Ok(None);
         };
+        if !self.channel.ends_the_wait(reason) {
+            return Ok(None);
+        }
         if self
             .evidence
             .committed()
@@ -1006,7 +1078,7 @@ mod tests {
 
     fn open() -> (Channel, PipeWriter) {
         let (reader, writer) = std::io::pipe().unwrap();
-        (Channel::start(reader).unwrap(), writer)
+        (Channel::start(reader, || {}).unwrap(), writer)
     }
 
     fn ms(millis: u64) -> Duration {
@@ -1174,6 +1246,13 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_shows_its_state_when_debugged() {
+        let (channel, _daemon) = open();
+        let shown = format!("{channel:?}");
+        assert!(shown.starts_with("Channel { shared: Shared {"), "{shown}");
+    }
+
+    #[test]
     fn errors_say_what_happened() {
         assert!(NotReady::Died.to_string().contains("ended before"));
         assert!(NotReady::Malformed.to_string().contains("malformed"));
@@ -1205,7 +1284,7 @@ mod tests {
     #[test]
     fn a_notifier_speaks_the_protocol() {
         let (reader, writer) = std::io::pipe().unwrap();
-        let mut channel = Channel::start(reader).unwrap();
+        let mut channel = Channel::start(reader, || {}).unwrap();
         let mut notifier = Notifier { pipe: writer };
         notifier.progress("").unwrap();
         notifier.progress("loading").unwrap();
@@ -1228,7 +1307,7 @@ mod tests {
         assert_eq!(channel.progress_reports(), 1);
 
         let (reader, writer) = std::io::pipe().unwrap();
-        let mut channel = Channel::start(reader).unwrap();
+        let mut channel = Channel::start(reader, || {}).unwrap();
         drop(Notifier { pipe: writer });
         assert_eq!(channel.wait(LONG), Err(NotReady::Died));
     }
@@ -1279,12 +1358,44 @@ mod tests {
         assert_eq!(channel.wait(LONG), Ok(()));
     }
 
+    #[cfg(all(unix, feature = "launch"))]
+    #[test]
+    fn dropping_the_channel_of_a_silent_daemon_closes_the_launcher_s_end_at_once() {
+        // The daemon holds its end open and sends nothing: before, the reader
+        // waited for its next message or its exit, however long that took.
+        let (reader, stop, daemon) = crate::local::unix::ready_pipe().unwrap();
+        let mut channel = Channel::start(reader, move || drop(stop)).unwrap();
+        let reading = channel.reader_thread();
+        // Give the reader time to block, so the drop has to wake it.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Nothing reports that the reader thread is blocked in its read."
+        )]
+        std::thread::sleep(ms(50));
+        drop(channel);
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = reading.join();
+            let _ = done.send(());
+        });
+        assert!(
+            finished.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "the reader outlived its channel"
+        );
+        let mut daemon = PipeWriter::from(daemon);
+        assert_eq!(
+            daemon.write_all(b"progress\n").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
     #[test]
     fn dropping_the_channel_closes_the_launcher_s_end() {
         let (channel, mut daemon) = open();
         drop(channel);
-        // The reader stops after the next message instead of reading on, so
-        // a daemon's send fails rather than waiting on a full pipe.
+        // Even a reader that nothing can wake stops after the next message
+        // instead of reading on, so a daemon's send fails rather than
+        // waiting on a full pipe.
         let error = loop {
             if let Err(error) = daemon.write_all(b"progress\n") {
                 break error;
@@ -1354,12 +1465,136 @@ mod tests {
 
     #[test]
     fn silence_past_the_bound_ends_the_selection() {
-        let (channel, _daemon) = open();
-        let mut signaled = Signaled::new(Unproven { probes: 0 }, channel, Duration::ZERO);
+        // Whatever the process did: a clean exit excuses only the channel's
+        // end, not a channel that stayed silent.
+        for failed in [true, false] {
+            let (mut channel, _daemon) = open();
+            channel.watch_exit(move || failed);
+            let mut signaled = Signaled::new(Unproven { probes: 0 }, channel, Duration::ZERO);
+            assert_eq!(
+                await_selection(SELECTION, &mut signaled),
+                Err(SignaledError::NotReady(NotReady::Silent)),
+                "failed: {failed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_message_ends_the_selection_even_after_a_clean_exit() {
+        let (mut channel, mut daemon) = open();
+        channel.watch_exit(|| false);
+        daemon.write_all(b"nonsense\n").unwrap();
+        drop(daemon);
+        let mut signaled = Signaled::new(Unproven { probes: 0 }, channel, LONG);
         assert_eq!(
             await_selection(SELECTION, &mut signaled),
-            Err(SignaledError::NotReady(NotReady::Silent))
+            Err(SignaledError::NotReady(NotReady::Malformed))
         );
+    }
+
+    /// Evidence for a daemon another launcher started: no probe reaches it
+    /// before the `answers`th.
+    struct Winner {
+        probes: usize,
+        answers: usize,
+    }
+
+    impl Evidence for Winner {
+        type Proof = usize;
+        type Error = ();
+        fn committed(&mut self) -> Result<bool, ()> {
+            Ok(false)
+        }
+        fn probe(&mut self, _: Instant) -> Result<Option<usize>, ()> {
+            self.probes += 1;
+            Ok((self.probes >= self.answers).then_some(self.probes))
+        }
+    }
+
+    /// A channel whose daemon exited, cleanly unless `failed`.
+    fn exited(failed: bool) -> Channel {
+        let mut channel = dead();
+        channel.watch_exit(move || failed);
+        channel
+    }
+
+    #[test]
+    fn after_a_clean_exit_the_probes_go_on_until_a_winner_answers() {
+        // A daemon that lost the bind election exits with code zero, maybe
+        // before the winner serves. Its dead channel ended the wait at the
+        // first failed probe, although the winner was about to answer.
+        let mut signaled = Signaled::new(
+            Winner {
+                probes: 0,
+                answers: 3,
+            },
+            exited(false),
+            LONG,
+        );
+        assert_eq!(
+            await_selection(SELECTION, &mut signaled),
+            Ok(Selection::Current(3))
+        );
+
+        // Nobody answers: the budget ends the wait, not the dead channel.
+        let budget = Budget {
+            commit: ms(100),
+            proof: Duration::ZERO,
+        };
+        let started = Instant::now();
+        let mut signaled = Signaled::new(
+            Winner {
+                probes: 0,
+                answers: usize::MAX,
+            },
+            exited(false),
+            LONG,
+        );
+        assert_eq!(
+            await_selection(budget, &mut signaled),
+            Ok(Selection::NotCommitted)
+        );
+        assert!(started.elapsed() >= ms(100));
+    }
+
+    #[test]
+    fn a_failed_exit_still_ends_the_selection_at_once() {
+        let mut signaled = Signaled::new(
+            Winner {
+                probes: 0,
+                answers: 3,
+            },
+            exited(true),
+            LONG,
+        );
+        assert_eq!(
+            await_selection(SELECTION, &mut signaled),
+            Err(SignaledError::NotReady(NotReady::Died))
+        );
+        assert_eq!(signaled.into_parts().0.probes, 1);
+    }
+
+    #[test]
+    fn a_failed_exit_seen_after_the_channel_ended_ends_the_selection_then() {
+        // The channel can end a moment before the exit status is there: the
+        // round that finds the status ends the wait.
+        let rounds = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut channel = dead();
+        let asked = Arc::clone(&rounds);
+        channel.watch_exit(move || asked.fetch_add(1, Ordering::SeqCst) >= 2);
+        let mut signaled = Signaled::new(
+            Winner {
+                probes: 0,
+                answers: usize::MAX,
+            },
+            channel,
+            LONG,
+        );
+        assert_eq!(
+            await_selection(SELECTION, &mut signaled),
+            Err(SignaledError::NotReady(NotReady::Died))
+        );
+        assert_eq!(signaled.into_parts().0.probes, 3);
     }
 
     /// Probes made while waiting `budget` for a daemon that says nothing more.
@@ -1814,6 +2049,56 @@ mod tests {
                 await_selection_async(SELECTION, &mut signaled).await,
                 Err(SignaledError::Evidence("record unreadable"))
             );
+        }
+
+        struct AsyncWinner {
+            probes: usize,
+            answers: usize,
+        }
+
+        impl AsyncEvidence for AsyncWinner {
+            type Proof = usize;
+            type Error = ();
+            async fn committed(&mut self) -> Result<bool, ()> {
+                Ok(false)
+            }
+            async fn probe(&mut self) -> Result<Option<usize>, ()> {
+                self.probes += 1;
+                Ok((self.probes >= self.answers).then_some(self.probes))
+            }
+        }
+
+        #[tokio::test]
+        async fn after_a_clean_exit_the_probes_go_on_until_a_winner_answers() {
+            let mut signaled = Signaled::new(
+                AsyncWinner {
+                    probes: 0,
+                    answers: 3,
+                },
+                exited(false),
+                LONG,
+            );
+            assert_eq!(
+                await_selection_async(SELECTION, &mut signaled).await,
+                Ok(Selection::Current(3))
+            );
+        }
+
+        #[tokio::test]
+        async fn a_failed_exit_still_ends_the_selection_at_once() {
+            let mut signaled = Signaled::new(
+                AsyncWinner {
+                    probes: 0,
+                    answers: 3,
+                },
+                exited(true),
+                LONG,
+            );
+            assert_eq!(
+                await_selection_async(SELECTION, &mut signaled).await,
+                Err(SignaledError::NotReady(NotReady::Died))
+            );
+            assert_eq!(signaled.into_parts().0.probes, 1);
         }
 
         #[tokio::test]

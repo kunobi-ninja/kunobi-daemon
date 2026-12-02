@@ -117,11 +117,14 @@ Each message restarts the launcher's silence bound, so a slow start that keeps
 reporting progress is not cut off. A daemon that exits or closes the channel
 before `ready` is reported as `NotReady::Died` at once. A daemon that lost the
 bind election exits too, possibly before the winner serves, so a launcher that
-may race others follows `Died` with `DaemonChild::wait_until_live`. A malformed
-message fails the wait. `selection::Evidence` users wrap their evidence in
+waits on the channel alone and may race others follows `Died` with
+`DaemonChild::wait_until_live`. A malformed message fails the wait.
+`selection::Evidence` users wrap their evidence in
 `readiness::channel::Signaled`, which wakes each round on the channel instead
 of a poll interval and keeps the selection rules: only a fresh probe reports a
-candidate current.
+candidate current. When the channel ends, `Signaled` asks how the daemon
+exited. A nonzero exit code or a signal ends the wait at once; after exit code
+zero the probes go on until a winner answers or the budget runs out.
 
 On Unix the channel is a pipe whose write end is the only descriptor above
 stderr that survives the exec. On Windows it is a named pipe with a random
