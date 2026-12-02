@@ -273,12 +273,18 @@ fn read_regular(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
 
 /// Create `dir` if needed and check that it is private to this user.
 ///
-/// The directory itself must not be a symlink, or a junction on Windows. On
-/// Unix it must belong to the effective user, and its mode becomes 0700.
-/// Either refusal is `PermissionDenied`. Ancestors are not checked. On
-/// Windows, the ACL the directory inherits decides who else may use it.
+/// Use it for a directory the application owns: an existing directory is
+/// changed to mode 0700 on Unix. The directory itself must not be a symlink,
+/// or a junction on Windows. On Unix it must belong to the effective user.
+/// Either refusal is `PermissionDenied`. Ancestors are not checked, but on
+/// Unix any this call creates are made 0700 too, and no directory it creates
+/// is ever more open than that. On Windows, the ACL the directory inherits
+/// decides who else may use it.
 #[cfg(feature = "local")]
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    create_private_dirs(dir)?;
+    #[cfg(not(unix))]
     std::fs::create_dir_all(dir)?;
     let metadata = std::fs::symlink_metadata(dir)?;
     if !metadata.is_dir() {
@@ -293,6 +299,35 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
+}
+
+/// Create `dir` and any missing ancestors with mode 0700, outermost first.
+///
+/// Each directory is created with that mode, never more open, and changed to
+/// exactly 0700 in case the umask removed some of the owner's access.
+/// Directories that already exist, and anything else already at a path, are
+/// left as they are.
+#[cfg(all(unix, feature = "local"))]
+pub(crate) fn create_private_dirs(dir: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    let created = match builder.create(dir) {
+        // An empty parent, of a relative name, fails here too: NotFound.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => match dir.parent() {
+            Some(parent) => {
+                create_private_dirs(parent)?;
+                builder.create(dir)
+            }
+            None => Err(error),
+        },
+        created => created,
+    };
+    match created {
+        Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// A discovery slot whose publishers and conditional cleanup share a lock.
