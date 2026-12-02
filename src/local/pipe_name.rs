@@ -12,10 +12,13 @@
 //! The SID keeps two users' services from sharing a name. It does not reserve
 //! the name: any local user can create a pipe of any name, this one included.
 //! Clients are protected by checking the server: a client end's credentials
-//! compare the pipe's owner with this user (see [`super::peer`]), so a pipe
-//! another user created first is reported as another user's, and
-//! [`super::socket::acquire`] fails with the bind's `ACCESS_DENIED` instead of
-//! reporting [`super::Bound::AlreadyRunning`]. Such a pipe still keeps the
+//! compare the pipe's owner with this user (see [`super::peer`]), so a pipe a
+//! user without administrator rights created first is reported as another
+//! user's, and [`super::socket::acquire`] fails with the bind's
+//! `ACCESS_DENIED` instead of reporting [`super::Bound::AlreadyRunning`]. A
+//! pipe the Administrators group or LocalSystem owns is checked by its
+//! server's PID instead, since only an administrator could have created it.
+//! A squatted pipe still keeps the
 //! service from binding its name until it closes. Bind the name with
 //! [`super::socket::acquire`], which also restricts the pipe to its owner,
 //! SYSTEM and Administrators.

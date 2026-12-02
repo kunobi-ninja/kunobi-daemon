@@ -91,19 +91,35 @@ pub(crate) fn pipe_client_runs_as_this_user(pipe: Handle) -> io::Result<bool> {
     Ok(same_sid(&client, &own))
 }
 
-/// Whether the server of the client-end pipe `pipe` runs as this process's
-/// user, read from the pipe itself: its owner, which the process that created
-/// the pipe's first instance set, against this process's token user and the
-/// default owner its token gives new objects.
+/// Who owns a named pipe, as a client end sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PipeOwner {
+    /// This process's token user, or the default owner its token gives new
+    /// objects.
+    ThisUser,
+    /// The Administrators group or LocalSystem, the default owners of what an
+    /// elevated administrator or a service creates. Only a process that can
+    /// already act as an administrator can create such a pipe, so it says
+    /// nothing about which user serves it.
+    Administrative,
+    /// Anyone else.
+    Other,
+}
+
+/// Who owns the client-end pipe `pipe`, read from the pipe itself: its owner,
+/// which the process that created the pipe's first instance set.
 ///
-/// The default owner matters for an elevated administrator: Windows can make
-/// the Administrators group, not the user, the owner of what such a process
-/// creates. The token can only assign an owner it holds, so another user
-/// cannot create a pipe that passes this check unless it can already act as an
-/// administrator. Reading the owner needs `READ_CONTROL`, which a client handle
-/// opened for reading has. `Ok(false)` only after a successful SID comparison;
-/// a failed query, or a pipe without an owner, is an error.
-pub(crate) fn pipe_server_runs_as_this_user(pipe: Handle) -> io::Result<bool> {
+/// The owner is compared with this process's token user and the default owner
+/// its token gives new objects, then with the Administrators group and
+/// LocalSystem. The default owner matters for an elevated administrator:
+/// Windows can make the Administrators group, not the user, the owner of what
+/// such a process creates. A token can only assign an owner it holds, so
+/// another user cannot create a pipe classed [`PipeOwner::ThisUser`] or
+/// [`PipeOwner::Administrative`] unless it can already act as an
+/// administrator. Reading the owner needs `READ_CONTROL`, which a client
+/// handle opened for reading has. A failed query, or a pipe without an owner,
+/// is an error.
+pub(crate) fn pipe_owner(pipe: Handle) -> io::Result<PipeOwner> {
     let mut owner = ptr::null_mut();
     let mut descriptor = ptr::null_mut();
     // SAFETY: `pipe` is the caller's live pipe handle, and `owner` and
@@ -137,7 +153,27 @@ pub(crate) fn pipe_server_runs_as_this_user(pipe: Handle) -> io::Result<bool> {
     let token = process_token(unsafe { GetCurrentProcess() })?;
     let user = query_token_sid(&token, TOKEN_USER)?;
     let default_owner = query_token_sid(&token, TOKEN_OWNER)?;
-    Ok(sid_is_either(owner, &user, &default_owner))
+    Ok(classify_owner(owner, &user, &default_owner))
+}
+
+/// Class `owner`, which must point to a valid SID, against `user`, a
+/// `TOKEN_USER` buffer, and `default_owner`, a `TOKEN_OWNER` buffer. This
+/// user comes first, so an elevated administrator whose default owner is the
+/// Administrators group gets [`PipeOwner::ThisUser`] for its own pipes.
+fn classify_owner(owner: *const c_void, user: &[usize], default_owner: &[usize]) -> PipeOwner {
+    if sid_is_either(owner, user, default_owner) {
+        return PipeOwner::ThisUser;
+    }
+    let administrative = [WIN_BUILTIN_ADMINISTRATORS_SID, WIN_LOCAL_SYSTEM_SID]
+        .iter()
+        // SAFETY: the caller keeps `owner` valid for this call, and
+        // IsWellKnownSid only reads it.
+        .any(|&kind| unsafe { IsWellKnownSid(owner, kind) } != 0);
+    if administrative {
+        PipeOwner::Administrative
+    } else {
+        PipeOwner::Other
+    }
 }
 
 /// Whether `sid` is the SID that `user`, a `TOKEN_USER` buffer, or
@@ -207,6 +243,10 @@ const TOKEN_OWNER: i32 = 4;
 /// `SE_OBJECT_TYPE` for a kernel object, which covers a named pipe's handle.
 const SE_KERNEL_OBJECT: i32 = 6;
 const OWNER_SECURITY_INFORMATION: u32 = 0x0000_0001;
+/// `WELL_KNOWN_SID_TYPE` values: BUILTIN\Administrators (S-1-5-32-544) and
+/// LocalSystem (S-1-5-18).
+const WIN_BUILTIN_ADMINISTRATORS_SID: i32 = 26;
+const WIN_LOCAL_SYSTEM_SID: i32 = 22;
 
 /// The token this thread is impersonating, or `None` when it has none.
 ///
@@ -517,6 +557,7 @@ unsafe extern "system" {
         sacl: *mut *mut c_void,
         descriptor: *mut *mut c_void,
     ) -> u32;
+    fn IsWellKnownSid(sid: *const c_void, kind: i32) -> i32;
 }
 
 /// Memory the OS allocated with `LocalAlloc`.
@@ -1876,16 +1917,23 @@ pub(crate) mod test_pipes {
         error.raw_os_error() != Some(ERROR_NOT_ALL_ASSIGNED as i32)
     }
 
-    /// A listener on `name` whose pipe SYSTEM owns and everyone may open: what
-    /// another user would leave by creating the pipe first. `None` when this
-    /// process cannot name SYSTEM as an owner.
+    /// A listener on `name` whose pipe LocalService owns and everyone may
+    /// open: what another user would leave by creating the pipe first. `None`
+    /// when this process cannot name another owner.
     pub(crate) fn squatted_listener(name: &str) -> Option<Listener> {
+        listener_owned_by(name, "LS")
+    }
+
+    /// A listener on `name` whose pipe the SDDL account `owner`, such as `SY`
+    /// or `BA`, owns and everyone may open. `None` when this process cannot
+    /// name any owner it likes.
+    pub(crate) fn listener_owned_by(name: &str, owner: &str) -> Option<Listener> {
         if !enable_restore_privilege() {
-            eprintln!("skipped: this process cannot create a pipe another user owns");
+            eprintln!("skipped: this process cannot create a pipe another account owns");
             return None;
         }
-        let security =
-            SecurityDescriptor::deserialize(widestring::u16cstr!("O:SYD:P(A;;GA;;;WD)")).unwrap();
+        let sddl = widestring::U16CString::from_str(format!("O:{owner}D:P(A;;GA;;;WD)")).unwrap();
+        let security = SecurityDescriptor::deserialize(&sddl).unwrap();
         Some(
             ListenerOptions::new()
                 .name(name.to_ns_name::<GenericNamespaced>().unwrap())
@@ -1930,18 +1978,41 @@ mod client_end_evidence_tests {
     }
 
     #[test]
-    fn a_pipe_owner_is_this_user_when_it_is_the_token_user_or_default_owner() {
-        // An elevated administrator's objects can be owned by Administrators
-        // (S-1-5-32-544) rather than by the user.
+    fn a_pipe_owner_is_classed_as_this_user_administrative_or_other() {
         let user = sid("S-1-5-21-1-2-3-1001");
-        let default_owner = sid("S-1-5-32-544");
+        let default_owner = sid("S-1-5-21-1-2-3-1010");
+        let administrators = sid("S-1-5-32-544");
+        let system = sid("S-1-5-18");
         let other = sid("S-1-5-21-1-2-3-1002");
+        let local_service = sid("S-1-5-19");
         let user_buffer = [user.0 as usize];
         let owner_buffer = [default_owner.0 as usize];
-        let owned_by = |owner: &LocalMemory| sid_is_either(owner.0, &user_buffer, &owner_buffer);
+        let class = |owner: &LocalMemory| classify_owner(owner.0, &user_buffer, &owner_buffer);
         assert_eq!(
-            (owned_by(&user), owned_by(&default_owner), owned_by(&other)),
-            (true, true, false)
+            [
+                &user,
+                &default_owner,
+                &administrators,
+                &system,
+                &other,
+                &local_service
+            ]
+            .map(class),
+            [
+                PipeOwner::ThisUser,
+                PipeOwner::ThisUser,
+                PipeOwner::Administrative,
+                PipeOwner::Administrative,
+                PipeOwner::Other,
+                PipeOwner::Other,
+            ]
+        );
+        // An elevated administrator's default owner can be Administrators:
+        // its own pipes are this user's, not merely administrative.
+        let elevated_owner = [administrators.0 as usize];
+        assert_eq!(
+            classify_owner(administrators.0, &user_buffer, &elevated_owner),
+            PipeOwner::ThisUser
         );
     }
 
@@ -1983,5 +2054,42 @@ mod client_end_evidence_tests {
                 UserEvidence::Connection
             )
         );
+    }
+
+    /// Whether this process's token gives new objects to the Administrators
+    /// group, as an elevated administrator's token can.
+    fn default_owner_is_administrators() -> bool {
+        // SAFETY: GetCurrentProcess returns a borrowed pseudo-handle.
+        let token = process_token(unsafe { GetCurrentProcess() }).unwrap();
+        let owner = query_token_sid(&token, TOKEN_OWNER).unwrap();
+        // SAFETY: TOKEN_OWNER starts with the SID pointer, into `owner`,
+        // which outlives the call; IsWellKnownSid only reads it.
+        unsafe { IsWellKnownSid(owner[0] as *const c_void, WIN_BUILTIN_ADMINISTRATORS_SID) != 0 }
+    }
+
+    #[test]
+    fn an_administrative_pipe_falls_back_to_its_servers_pid() {
+        // An elevated daemon's pipe, seen by a client that is not elevated.
+        // The server is this process, so the lookup by PID finds this user.
+        for owner in ["SY", "BA"] {
+            let name = unique_name(&format!("administrative-{owner}"));
+            let Some(_listener) = super::test_pipes::listener_owned_by(&name, owner) else {
+                return;
+            };
+            let client = WindowsDuplex::connect_once(&name).unwrap();
+            let evidence = client.credentials().unwrap();
+            // When this process is an elevated administrator, a pipe the
+            // Administrators group owns is its own.
+            let expected = if owner == "BA" && default_owner_is_administrators() {
+                UserEvidence::Connection
+            } else {
+                UserEvidence::PidLookup
+            };
+            assert_eq!(
+                (evidence.pid, evidence.same_user, evidence.user_evidence),
+                (ProcessId::new(std::process::id()), true, expected),
+                "owner {owner}"
+            );
+        }
     }
 }

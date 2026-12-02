@@ -15,17 +15,19 @@ const NO_CONNECTION_USER: [i32; 2] = [1368, 1347];
 
 /// Credentials for a connected named pipe whose handle is `pipe`. On the
 /// server's end the client's user is read from the connection when it carries
-/// one, and looked up by PID otherwise. On a client's end the server's user is
-/// the pipe's owner, never a lookup by PID: any local user can create a pipe of
-/// any name, and the process that now has the server's PID need not be the
-/// one serving this pipe. See the parent module for what they describe.
+/// one, and looked up by PID otherwise. On a client's end the server's user
+/// comes from the pipe's owner: any local user can create a pipe of any name,
+/// and the process that now has the server's PID need not be the one serving
+/// this pipe. Only a pipe owned by the Administrators group or LocalSystem,
+/// which only an administrator could create, falls back to the lookup by PID.
+/// See the parent module for what they describe.
 fn pipe_credentials(
     stream: &impl interprocess::local_socket::traits::StreamCommon,
     pipe: RawHandle,
     server_end: bool,
 ) -> io::Result<Credentials> {
     use super::super::windows::{
-        pipe_client_runs_as_this_user, pipe_server_runs_as_this_user, process_runs_as_this_user,
+        PipeOwner, pipe_client_runs_as_this_user, pipe_owner, process_runs_as_this_user,
     };
     let pid = stream
         .peer_creds()?
@@ -33,12 +35,16 @@ fn pipe_credentials(
         .and_then(ProcessId::new)
         .ok_or_else(|| io::Error::other("named-pipe peer has no PID"))?;
     let (same_user, evidence) = if !server_end {
-        // A failed owner query is an error: falling back to the PID here
-        // would bring back the check a squatted pipe defeats.
-        (
-            pipe_server_runs_as_this_user(pipe)?,
-            UserEvidence::Connection,
-        )
+        // A failed owner query is an error: falling back to the PID on any
+        // pipe would bring back the check a squatted pipe defeats.
+        match pipe_owner(pipe)? {
+            PipeOwner::ThisUser => (true, UserEvidence::Connection),
+            // What an elevated process creates, such as a daemon a scheduled
+            // task started with highest privileges, seen by a client that is
+            // not elevated. The server's token user still answers.
+            PipeOwner::Administrative => (process_runs_as_this_user(pid)?, UserEvidence::PidLookup),
+            PipeOwner::Other => (false, UserEvidence::Connection),
+        }
     } else {
         match pipe_client_runs_as_this_user(pipe) {
             Ok(same_user) => (same_user, UserEvidence::Connection),

@@ -85,9 +85,11 @@ pub enum UserEvidence {
     /// The user of the process that has the connection's peer PID. This is
     /// weaker than [`Self::Connection`]: if the peer has exited while another
     /// process holds its end, a process that reused the PID is checked
-    /// instead. Only a Windows server gets this, when its client allows only
+    /// instead. Only Windows gives this: to a server whose client allows only
     /// anonymous impersonation or has not been read from yet under dynamic
-    /// context tracking.
+    /// context tracking, and to a client whose server's pipe the
+    /// Administrators group or LocalSystem owns, as when the server is
+    /// elevated and the client is not.
     PidLookup,
 }
 
