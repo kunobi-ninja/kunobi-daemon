@@ -20,6 +20,11 @@
 //! [`Selection::NotCommitted`] (the candidate may be discarded). This is the
 //! boundary [`crate::replacement::Failure::committed`] draws for the driver.
 //!
+//! A commit can also land during the last probe before the commit budget
+//! runs out. So `NotCommitted` needs one more read of the record after that
+//! probe; if the record names the candidate by then, the answer is
+//! `Committed`.
+//!
 //! Polling is the default wait between rounds. A source that can be woken
 //! overrides [`Evidence::wait`], or `AsyncEvidence::wait` with the `async`
 //! feature, without changing the decision rules.
@@ -39,7 +44,8 @@ pub enum Selection<P> {
     /// [`Budget::proof`]. The candidate is authoritative: do not roll back,
     /// restart or select anything around it.
     Committed,
-    /// [`Budget::commit`] passed without the selection naming the candidate.
+    /// [`Budget::commit`] passed without the selection naming the candidate,
+    /// read after the last probe.
     NotCommitted,
 }
 
@@ -67,7 +73,8 @@ pub trait Evidence {
     type Error;
 
     /// Whether the published selection names the candidate. Read before each
-    /// probe; a record is never treated as a proof.
+    /// probe, and again before reporting [`Selection::NotCommitted`]; a record
+    /// is never treated as a proof.
     fn committed(&mut self) -> Result<bool, Self::Error>;
 
     /// A fresh proof from the candidate, or `None`. Bound blocking I/O by
@@ -100,14 +107,19 @@ pub fn await_selection<E: Evidence>(
     loop {
         let committed = evidence.committed()?;
         watch.record(start.elapsed(), committed);
-        let until = start + watch.until();
+        let until = deadline(start, watch.until());
         let proof = evidence.probe(until)?.filter(|_| Instant::now() < until);
         let proven = proof.is_some();
-        match watch.decide(start.elapsed(), proven) {
+        let mut decision = watch.decide(start.elapsed(), proven);
+        if decision == Decision::NotCommitted {
+            let committed = evidence.committed()?;
+            decision = watch.confirm(start.elapsed(), committed);
+        }
+        match decision {
             Decision::Current => return Ok(Selection::Current(proof.expect("proven above"))),
             Decision::Committed => return Ok(Selection::Committed),
             Decision::NotCommitted => return Ok(Selection::NotCommitted),
-            Decision::Wait => evidence.wait(start + watch.until()),
+            Decision::Wait => evidence.wait(deadline(start, watch.until())),
         }
     }
 }
@@ -121,7 +133,8 @@ pub trait AsyncEvidence {
     type Error;
 
     /// Whether the published selection names the candidate. Read before each
-    /// probe; a record is never treated as a proof.
+    /// probe, and again before reporting [`Selection::NotCommitted`]; a record
+    /// is never treated as a proof.
     fn committed(&mut self) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send;
 
     /// A fresh proof from the candidate, or `None`. The caller also enforces the
@@ -158,19 +171,36 @@ pub async fn await_selection_async<E: AsyncEvidence>(
     loop {
         let committed = evidence.committed().await?;
         watch.record(start.elapsed(), committed);
-        let until = start + watch.until();
+        let until = deadline(start, watch.until());
         let proof = match tokio::time::timeout_at(until, evidence.probe()).await {
             Ok(proof) => proof?.filter(|_| tokio::time::Instant::now() < until),
             Err(_) => None,
         };
         let proven = proof.is_some();
-        match watch.decide(start.elapsed(), proven) {
+        let mut decision = watch.decide(start.elapsed(), proven);
+        if decision == Decision::NotCommitted {
+            let committed = evidence.committed().await?;
+            decision = watch.confirm(start.elapsed(), committed);
+        }
+        match decision {
             Decision::Current => return Ok(Selection::Current(proof.expect("proven above"))),
             Decision::Committed => return Ok(Selection::Committed),
             Decision::NotCommitted => return Ok(Selection::NotCommitted),
-            Decision::Wait => evidence.wait(start + watch.until()).await,
+            Decision::Wait => evidence.wait(deadline(start, watch.until())).await,
         }
     }
+}
+
+/// The longest wait a round's deadline expresses. Adding a budget such as
+/// [`Duration::MAX`] to an instant panics, so a longer one is cut to this,
+/// which no wait reaches. Tokio clamps its own delays to the same 30 years;
+/// a century already overflows some platforms' clocks.
+// 30 years of 365 days, in seconds.
+const FOREVER: Duration = Duration::from_secs(946_080_000);
+
+/// `after` from `start`, on either clock, without overflowing.
+fn deadline<I: std::ops::Add<Duration, Output = I>>(start: I, after: Duration) -> I {
+    start + after.min(FOREVER)
 }
 
 /// The decision after one round, separated from I/O so it can be model-checked.
@@ -225,6 +255,17 @@ impl Watch {
             (None, true) => Decision::NotCommitted,
         }
     }
+
+    /// Decide again from a record read at `elapsed`, after the round's probe.
+    ///
+    /// [`Decision::NotCommitted`] lets the caller discard the candidate, but
+    /// the record it rests on was read before the probe, and a commit may have
+    /// landed while the probe ran to the deadline. Only that decision depends
+    /// on the record staying unchanged, so only it is confirmed.
+    fn confirm(&mut self, elapsed: Duration, committed: bool) -> Decision {
+        self.record(elapsed, committed);
+        self.decide(elapsed, false)
+    }
 }
 
 /// Properties of the decision rules for every sequence of evidence, not only
@@ -266,7 +307,19 @@ mod proofs {
             }
             elapsed += small();
             let proven: bool = kani::any();
-            let decision = watch.decide(elapsed, proven);
+            let mut decision = watch.decide(elapsed, proven);
+            // NotCommitted is confirmed by a read after the probe, which may
+            // see a commit that landed while it ran.
+            if decision == Decision::NotCommitted {
+                elapsed += small();
+                let late: bool = kani::any();
+                seen_commit |= late;
+                decision = watch.confirm(elapsed, late);
+                assert!(decision != Decision::Wait);
+                if late {
+                    assert!(decision == Decision::Committed);
+                }
+            }
 
             // Only a fresh proof in this very round reports the candidate current.
             assert_eq!(decision == Decision::Current, proven);
@@ -274,7 +327,8 @@ mod proofs {
             if decision == Decision::Committed {
                 assert!(seen_commit && !proven);
             }
-            // A commit once read is never reported as NotCommitted.
+            // A commit once read, before or after the probe, is never
+            // reported as NotCommitted.
             if decision == Decision::NotCommitted {
                 assert!(!seen_commit && elapsed >= budget.commit);
             }
@@ -329,7 +383,7 @@ mod properties {
             commit in budget(),
             proof in budget(),
             rounds in proptest::collection::vec(
-                (step(), any::<bool>(), step(), any::<bool>()),
+                (step(), any::<bool>(), step(), any::<bool>(), step(), any::<bool>()),
                 1..128,
             ),
         ) {
@@ -338,7 +392,7 @@ mod properties {
             let mut elapsed = Duration::ZERO;
             let mut seen_commit = false;
 
-            for (before_read, committed, probing, proven) in rounds {
+            for (before_read, committed, probing, proven, confirming, late) in rounds {
                 elapsed += before_read;
                 watch.record(elapsed, committed);
                 seen_commit |= committed;
@@ -346,7 +400,16 @@ mod properties {
                     prop_assert!(watch.until() <= elapsed + budget.proof);
                 }
                 elapsed += probing;
-                let decision = watch.decide(elapsed, proven);
+                let mut decision = watch.decide(elapsed, proven);
+                if decision == Decision::NotCommitted {
+                    elapsed += confirming;
+                    seen_commit |= late;
+                    decision = watch.confirm(elapsed, late);
+                    prop_assert_ne!(decision, Decision::Wait);
+                    if late {
+                        prop_assert_eq!(decision, Decision::Committed);
+                    }
+                }
 
                 prop_assert_eq!(decision == Decision::Current, proven);
                 if decision == Decision::Committed {
