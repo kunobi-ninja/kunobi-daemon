@@ -60,8 +60,8 @@ exclude_re = [
     # the Windows job tests it. The name it composes stays in scope.
     '^src/local/pipe_name\.rs:.*\bfor_current_user\b',
     # Built only without the `local` feature, and mutants are tested with all
-    # features. The `--no-default-features` test runs still exercise it.
-    '^src/warmup\.rs:.*\bpolled_exit_by\b',
+    # features. The `--no-default-features` test runs still exercise them.
+    '^src/warmup\.rs:.*\b(polled_exit_by|pid_kill|unwatched)\b',
     # O_NOFOLLOW and O_NONBLOCK share no bits, so `^` gives the same flags as
     # `|`. The `&` mutant stays in scope.
     '^src/publication\.rs:.*replace \| with \^ in read_regular',

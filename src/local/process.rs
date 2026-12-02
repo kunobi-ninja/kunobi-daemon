@@ -329,6 +329,63 @@ pub(crate) fn wait_child(
     }
 }
 
+/// Kill a child this process owns, unless it has already exited.
+///
+/// `kill` is the child's own kill, `Child::kill` or its Windows counterpart,
+/// and `exit` is its handle as in [`wait_child`].
+///
+/// On Unix `Child::kill` signals the PID. A child that exited while SIGCHLD
+/// was ignored has been reaped by the kernel, and its PID may already name
+/// another process. So an exit the handle has seen sends no signal at all.
+/// On Linux a running child is killed through its pidfd, which cannot reach
+/// another process. Elsewhere it is killed by PID after the handle said it
+/// was running, which leaves a window of one system call for it to exit, be
+/// reaped and have its PID reused. Without an exit event `kill` is called
+/// as before. On every path, a child that is gone is not an error.
+///
+/// On Windows `kill` terminates the child through its process handle, which
+/// keeps the PID from being reused, so it is called as is.
+pub(crate) fn kill_child(
+    kill: impl FnOnce() -> io::Result<()>,
+    exit: Option<&mut ProcessHandle>,
+) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Some(exit) = exit.filter(|exit| !exit.is_pid_only()) {
+        if exit.has_exited()? {
+            return Ok(());
+        }
+        if let Some(sent) = exit.kill_by_event() {
+            return sent;
+        }
+    }
+    #[cfg(windows)]
+    let _ = exit;
+    killed_after(kill())
+}
+
+impl ProcessHandle {
+    /// SIGKILL through the exit event where it can carry a signal: a pidfd.
+    /// A kqueue cannot. `None` asks the caller to kill by PID.
+    #[cfg(unix)]
+    fn kill_by_event(&self) -> Option<io::Result<()>> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Source::Event(event) = &self.source {
+            return event.kill();
+        }
+        None
+    }
+}
+
+/// What a kill by PID returned. On Unix ESRCH means no process has the PID:
+/// the child exited and was reaped, which is what the kill was for.
+fn killed_after(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        #[cfg(unix)]
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+        result => result,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,6 +620,92 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(30);
         assert!(wait_child(|| child.try_wait(), None, deadline).unwrap());
         assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    /// Once the handle has seen the exit, the PID may name another process
+    /// (when SIGCHLD is ignored), so the kill must not signal it.
+    #[test]
+    fn an_exit_the_handle_has_seen_sends_no_kill() {
+        let mut child = blocked_child();
+        let mut exit = ProcessHandle::for_child(&child).unwrap();
+        release(&mut child);
+        exit.wait().unwrap();
+        let mut by_pid = false;
+        kill_child(
+            || {
+                by_pid = true;
+                Ok(())
+            },
+            Some(&mut exit),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        assert!(!by_pid, "an exited child was signalled by PID");
+        // Windows kills through the child's process handle, which pins it.
+        #[cfg(windows)]
+        assert!(by_pid);
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    #[test]
+    fn a_running_child_is_killed() {
+        let mut child = blocked_child();
+        let mut exit = ProcessHandle::for_child(&child).unwrap();
+        let mut by_pid = false;
+        kill_child(
+            || {
+                by_pid = true;
+                child.kill()
+            },
+            Some(&mut exit),
+        )
+        .unwrap();
+        // Linux sends the signal through the pidfd; other systems by PID.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        assert!(!by_pid, "Linux killed by PID despite a pidfd");
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        assert!(by_pid);
+        // Bounded, so a kill that sent nothing fails instead of hanging.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(
+            exit.wait_until(deadline).unwrap(),
+            "the child was not killed"
+        );
+        let status = child.wait().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+        #[cfg(windows)]
+        assert_ne!(status.code(), Some(3), "the child was not killed");
+    }
+
+    /// Without an exit event the kill goes by PID, and a PID no process has
+    /// any more, the child reaped by the kernel, is not an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_kill_by_pid_of_a_reaped_child_succeeds_and_other_errors_do_not() {
+        let mut child = blocked_child();
+        let mut exit = pid_only(&child);
+        let gone = || Err(io::Error::from_raw_os_error(libc::ESRCH));
+        kill_child(gone, Some(&mut exit)).unwrap();
+        kill_child(gone, None).unwrap();
+        let refused = kill_child(|| Err(io::Error::from_raw_os_error(libc::EPERM)), None);
+        assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        // The pid-only handle does not answer for the child: the kill went
+        // by PID even though the child still runs.
+        let mut by_pid = false;
+        kill_child(
+            || {
+                by_pid = true;
+                child.kill()
+            },
+            Some(&mut exit),
+        )
+        .unwrap();
+        assert!(by_pid);
+        child.wait().unwrap();
     }
 
     #[cfg(feature = "async")]

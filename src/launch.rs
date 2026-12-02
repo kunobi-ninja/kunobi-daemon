@@ -37,8 +37,10 @@
 //! children whose lifetime the caller controls.
 //!
 //! [`DaemonChild::wait_until_live`] probes it until it serves, and stops early
-//! when it exits first: the OS reports the exit as an event, so a daemon that
-//! fails at startup does not cost the caller its whole budget.
+//! when it fails first: the OS reports the exit as an event, so a daemon that
+//! exits with an error at startup does not cost the caller its whole budget.
+//! An exit with code zero keeps the probes going, because a daemon that lost
+//! the bind election exits that way, possibly before the winner serves.
 //!
 //! # Knowing when it is ready
 //!
@@ -442,10 +444,10 @@ pub struct DaemonChild {
 pub enum Startup {
     /// A probe succeeded.
     Live,
-    /// The daemon exited, and a probe made after its exit failed too. A
-    /// daemon that lost the bind election to another one exits as well, and
-    /// the probe after its exit then finds the winner, so this means no
-    /// daemon answered.
+    /// The daemon exited and no daemon answered: after a failed exit, the
+    /// one probe made after it failed; after exit code zero, which is how a
+    /// daemon that lost the bind election exits, no probe succeeded before
+    /// the deadline. See [`DaemonChild::wait_until_live`].
     Exited,
     /// The deadline passed with the daemon still running and no probe
     /// successful.
@@ -490,6 +492,9 @@ impl DaemonChild {
     }
 
     /// Block until the daemon exits.
+    ///
+    /// In a process that ignores SIGCHLD this fails once the daemon has
+    /// exited, because the kernel discards the status.
     pub fn wait(&mut self) -> io::Result<ExitStatus> {
         self.inner.wait()
     }
@@ -521,42 +526,104 @@ impl DaemonChild {
         &mut self.exit
     }
 
-    /// Probe with `is_live` until it succeeds, the daemon exits, or
+    /// Probe with `is_live` until it succeeds, the daemon fails, or
     /// `deadline` passes.
     ///
     /// Between probes this waits on the daemon's exit rather than sleeping,
-    /// for [`POLL`] at most, so a daemon that dies during startup ends the
-    /// wait at once. `is_live` must attempt a connect or a protocol probe and
-    /// bound its own blocking. An error means the exit could not be observed;
-    /// the daemon may still be running.
+    /// for [`POLL`] at most. What its exit means depends on its status:
+    ///
+    /// - A nonzero exit code or a signal is a failed start. One more probe
+    ///   is made, and the wait ends at once.
+    /// - Exit code zero is how a daemon that lost the bind election to
+    ///   another one normally exits, and it can exit before the winner
+    ///   serves: the election is decided when the winner takes the bind lock,
+    ///   before it binds. So probing goes on, at a growing pause up to 50 ms,
+    ///   until it succeeds or the deadline passes.
+    /// - In a process that ignores SIGCHLD the kernel discards the status, so
+    ///   the exit is treated as code zero. A daemon that fails to start there
+    ///   costs the whole budget, as with [`spawn_and_wait`].
+    ///
+    /// No probe starts once `deadline` has passed, and a success from a
+    /// probe that ends after it does not count, as in
+    /// [`readiness::wait_until`].
+    ///
+    /// `is_live` must attempt a connect or a protocol probe and bound its own
+    /// blocking. An error means the exit could not be observed; the daemon
+    /// may still be running.
     pub fn wait_until_live(
         &mut self,
         deadline: Instant,
         mut is_live: impl FnMut() -> bool,
     ) -> io::Result<Startup> {
         loop {
-            if is_live() {
-                return Ok(Startup::Live);
+            match probe_by(deadline, &mut is_live) {
+                Some(true) => return Ok(Startup::Live),
+                Some(false) => {}
+                None => return Ok(Startup::TimedOut),
             }
             let now = Instant::now();
-            if now >= deadline {
-                return Ok(Startup::TimedOut);
-            }
             if self.exits_by(deadline.min(now + POLL))? {
-                return Ok(if is_live() {
-                    Startup::Live
-                } else {
-                    Startup::Exited
-                });
+                break;
             }
         }
+        let live = if self.exit_failed(deadline) {
+            probe_by(deadline, &mut is_live) == Some(true)
+        } else {
+            crate::backoff::poll(
+                || Ok(probe_by(deadline, &mut is_live) == Some(true)),
+                Some(deadline),
+            )?
+        };
+        Ok(if live { Startup::Live } else { Startup::Exited })
+    }
+
+    /// Whether the daemon, whose exit was seen, exited with a nonzero code or
+    /// of a signal. False when its status was discarded.
+    fn exit_failed(&mut self, deadline: Instant) -> bool {
+        let mut status = None;
+        // On macOS the exit event can arrive just before the status can be
+        // collected. An error (ECHILD) means the kernel reaped the daemon.
+        let _ = crate::backoff::poll(
+            || {
+                status = self.inner.try_wait()?;
+                Ok(status.is_some())
+            },
+            Some(deadline),
+        );
+        status.is_some_and(|status| !status.success())
     }
 
     /// Stop the daemon forcibly: SIGKILL on Unix, `TerminateProcess` on
     /// Windows. A daemon that already exited is not an error.
+    ///
+    /// On Unix a daemon whose exit the handle has seen is not signalled, and
+    /// on Linux a running one is killed through its pidfd. A process that
+    /// ignores SIGCHLD has an exited daemon reaped by the kernel, and its PID
+    /// may then name another process; a kill by PID would reach that one.
+    /// macOS and the BSDs still kill by PID once the handle says the daemon
+    /// runs, so the daemon exiting, being reaped and its PID being reused
+    /// between that check and the signal would still misdirect it.
     pub fn kill(&mut self) -> io::Result<()> {
-        self.inner.kill()
+        #[cfg(unix)]
+        {
+            crate::local::kill_child(|| self.inner.kill(), Some(&mut self.exit))
+        }
+        #[cfg(windows)]
+        {
+            self.inner.kill()
+        }
     }
+}
+
+/// One probe made before `deadline`: `None` once it has passed, also when
+/// the probe itself ran past it.
+fn probe_by(deadline: Instant, is_live: &mut impl FnMut() -> bool) -> Option<bool> {
+    let passed = || deadline.saturating_duration_since(Instant::now()).is_zero();
+    if passed() {
+        return None;
+    }
+    let live = is_live();
+    (!passed()).then_some(live)
 }
 
 /// Poll `is_live` until it succeeds or `deadline` is reached.
@@ -578,14 +645,44 @@ pub fn wait_until_live(deadline: Instant, mut is_live: impl FnMut() -> bool) -> 
 /// reason the wait does not end when the spawned child exits: the peer
 /// another shim started may still be coming up. A caller that owns the only
 /// start uses [`DaemonCommand`] and [`DaemonChild::wait_until_live`].
+///
+/// On Unix the child is reaped once it exits, as a dropped [`DaemonChild`]
+/// is, so a long-lived caller is not left with zombies. A budget too long to add to
+/// the current time waits until the latest time the platform can represent.
 pub fn spawn_and_wait(
     command: &mut Command,
     budget: Duration,
     is_live: impl FnMut() -> bool,
 ) -> SpawnWait {
-    let spawn_error = spawn_detached(command).err();
-    let live = wait_until_live(Instant::now() + budget, is_live);
+    let (child, spawn_error) = match spawn_detached(command) {
+        Ok(child) => (Some(child), None),
+        Err(error) => (None, Some(error)),
+    };
+    let live = wait_until_live(deadline_after(budget), is_live);
+    // Reaped after the wait, so a child that has exited by then, such as one
+    // that lost the bind election, needs no thread. Windows has no zombies.
+    #[cfg(unix)]
+    let child = child.map(crate::candidate::Reaped::new);
+    drop(child);
     SpawnWait { live, spawn_error }
+}
+
+/// `budget` from now, or the latest instant this platform can represent if
+/// that is beyond it.
+fn deadline_after(budget: Duration) -> Instant {
+    let now = Instant::now();
+    if let Some(deadline) = now.checked_add(budget) {
+        return deadline;
+    }
+    let mut deadline = now;
+    let mut step = budget / 2;
+    while !step.is_zero() {
+        match deadline.checked_add(step) {
+            Some(later) => deadline = later,
+            None => step /= 2,
+        }
+    }
+    deadline
 }
 
 #[cfg(test)]
@@ -914,6 +1011,12 @@ mod tests {
     /// the release lets it finish.
     #[cfg(unix)]
     fn held_daemon() -> (DaemonChild, Held) {
+        held_daemon_exiting(3)
+    }
+
+    /// As [`held_daemon`], exiting with `code` once released.
+    #[cfg(unix)]
+    fn held_daemon_exiting(code: i32) -> (DaemonChild, Held) {
         let dir = tempfile::tempdir().unwrap();
         let fifo = dir.path().join("release");
         assert!(
@@ -925,8 +1028,9 @@ mod tests {
         );
         let mut command = DaemonCommand::new("/bin/sh");
         command
-            .args(["-c", "read line < \"$1\"; exit 3", "sh"])
-            .arg(&fifo);
+            .args(["-c", "read line < \"$1\"; exit \"$2\"", "sh"])
+            .arg(&fifo)
+            .arg(code.to_string());
         (command.spawn().unwrap(), Held { fifo, _dir: dir })
     }
 
@@ -937,10 +1041,11 @@ mod tests {
         held.release();
         let started = Instant::now();
         let outcome = child
-            .wait_until_live(started + Duration::from_secs(60), || false)
+            .wait_until_live(started + Duration::from_secs(10), || false)
             .unwrap();
         assert_eq!(outcome, Startup::Exited);
-        assert!(started.elapsed() < Duration::from_secs(30));
+        // A failed exit ends the wait well before the deadline.
+        assert!(started.elapsed() < Duration::from_secs(5));
         assert_eq!(child.wait().unwrap().code(), Some(3));
     }
 
@@ -991,9 +1096,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_daemon_that_exits_while_another_serves_is_live() {
-        // A daemon that lost the bind election exits, and the probe made
-        // after its exit reaches the one that won.
+    fn a_daemon_that_fails_while_another_serves_is_live() {
+        // A failed exit still gets one probe, which can reach another daemon.
         let (mut child, held) = held_daemon();
         held.release();
         child.exit_handle().wait().unwrap();
@@ -1007,6 +1111,211 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, Startup::Live);
         assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_that_exits_cleanly_before_the_winner_serves_is_live() {
+        // A daemon that lost the bind election exits with code zero, and the
+        // winner may bind only after that. Here it binds 100 ms after the
+        // exit, so a single probe after the exit cannot reach it.
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("winner.sock");
+        let (mut child, held) = held_daemon_exiting(0);
+        let mut exit = ProcessHandle::open(child.id()).unwrap();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let winner = {
+            let sock = sock.clone();
+            std::thread::spawn(move || {
+                exit.wait().unwrap();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "The stand-in winner binds a fixed time after the loser's exit."
+                )]
+                std::thread::sleep(Duration::from_millis(100));
+                let listener = std::os::unix::net::UnixListener::bind(sock).unwrap();
+                let _ = stopped.recv_timeout(SILENCE);
+                drop(listener);
+            })
+        };
+        held.release();
+        let started = Instant::now();
+        let outcome = child
+            .wait_until_live(started + SILENCE, || {
+                std::os::unix::net::UnixStream::connect(&sock).is_ok()
+            })
+            .unwrap();
+        stop.send(()).unwrap();
+        winner.join().unwrap();
+        assert_eq!(outcome, Startup::Live);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_that_exits_cleanly_with_nobody_serving_ends_at_the_deadline() {
+        let (mut child, held) = held_daemon_exiting(0);
+        held.release();
+        child.exit_handle().wait().unwrap();
+        let mut probes = 0;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let outcome = child
+            .wait_until_live(deadline, || {
+                probes += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!(outcome, Startup::Exited);
+        assert!(Instant::now() >= deadline);
+        // Probing went on after the exit, at a pause of at most 50 ms.
+        assert!(probes >= 4, "{probes} probes in 300 ms");
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_probe_that_succeeds_late_does_not_make_the_daemon_live() {
+        let (mut child, held) = held_daemon();
+        let mut probes = 0;
+        let outcome = child
+            .wait_until_live(Instant::now(), || {
+                probes += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(outcome, Startup::TimedOut);
+        assert_eq!(probes, 0, "a probe started after the deadline");
+
+        let deadline = Instant::now() + Duration::from_millis(50);
+        let outcome = child
+            .wait_until_live(deadline, || {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "The probe overruns the deadline on purpose."
+                )]
+                std::thread::sleep(Duration::from_millis(100));
+                true
+            })
+            .unwrap();
+        assert_eq!(outcome, Startup::TimedOut);
+        held.release();
+        assert_eq!(child.wait().unwrap().code(), Some(3));
+    }
+
+    /// Run by [`a_daemon_reaped_by_the_kernel_is_neither_signalled_nor_waited_for`]
+    /// in a process that ignores SIGCHLD. Does nothing in a normal test run.
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "helper process for the SIGCHLD-ignored test"]
+    fn auto_reap_helper() {
+        if std::env::var_os("KDAEMON_AUTO_REAP_HELPER").is_none() {
+            return;
+        }
+        crate::local::unix::auto_reap_children().unwrap();
+        let exits = |code: &str| {
+            let mut command = DaemonCommand::new("/bin/sh");
+            command.args(["-c", "exit \"$1\"", "sh", code]);
+            command.spawn().unwrap()
+        };
+
+        // The kernel reaps the daemon as it exits, and its PID is free for
+        // another process. Killing it must not signal that PID, nor fail.
+        let mut child = exits("3");
+        child.exit_handle().wait().unwrap();
+        assert!(
+            reaped_soon(child.id()),
+            "the kernel did not reap the daemon"
+        );
+        child.kill().unwrap();
+        // The status is gone, so waiting fails, at once.
+        let started = Instant::now();
+        assert!(child.wait().is_err());
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        // Without a status the exit counts as clean, so probing goes on.
+        let mut child = exits("3");
+        child.exit_handle().wait().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(300);
+        let outcome = child.wait_until_live(deadline, || false).unwrap();
+        assert_eq!(outcome, Startup::Exited);
+        assert!(Instant::now() >= deadline);
+
+        // An unselected candidate that already exited is dropped without a
+        // signal or a hang, whichever way it was started.
+        let mut candidate = crate::Candidate::from(exits("0"));
+        candidate.exit_handle().unwrap().wait().unwrap();
+        assert!(reaped_soon(candidate.id()));
+        let started = Instant::now();
+        drop(candidate);
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 0"]);
+        let mut candidate = crate::Candidate::new(spawn(&mut command).unwrap());
+        candidate.exit_handle().unwrap().wait().unwrap();
+        assert!(reaped_soon(candidate.id()));
+        let started = Instant::now();
+        drop(candidate);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_daemon_reaped_by_the_kernel_is_neither_signalled_nor_waited_for() {
+        // In its own process: ignoring SIGCHLD here would change every other
+        // test that runs in this one.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "launch::tests::auto_reap_helper",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("KDAEMON_AUTO_REAP_HELPER", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_and_wait_reaps_its_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("pid");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo $$ > \"$1\"", "sh"]).arg(&out);
+        let mut pid = None;
+        let outcome = spawn_and_wait(&mut command, SILENCE, || {
+            pid = std::fs::read_to_string(&out)
+                .ok()
+                .and_then(|pid| pid.trim().parse().ok())
+                .and_then(crate::ProcessId::new);
+            pid.is_some()
+        });
+        assert!(outcome.live);
+        assert!(outcome.spawn_error.is_none());
+        assert!(reaped_soon(pid.unwrap()), "the child was left a zombie");
+    }
+
+    #[test]
+    fn a_budget_too_long_to_represent_waits_without_panicking() {
+        let far = deadline_after(Duration::MAX);
+        assert!(far > Instant::now() + Duration::from_secs(1_000_000));
+        let soon = deadline_after(Duration::from_secs(5));
+        let left = soon.saturating_duration_since(Instant::now());
+        assert!(left > Duration::from_secs(4) && left <= Duration::from_secs(5));
+
+        let mut command = Command::new("/this/does/not/exist-kunobi-daemon-launch");
+        let outcome = spawn_and_wait(&mut command, Duration::MAX, || true);
+        assert!(outcome.live);
     }
 
     /// True once no process, not even a zombie, has `pid`.
@@ -1180,6 +1489,29 @@ mod tests {
     }
 
     #[test]
+    fn kill_stops_a_running_daemon() {
+        let mut child = silent_daemon().spawn().unwrap();
+        child.kill().unwrap();
+        // Bounded, so a kill that sent nothing fails instead of waiting for
+        // the daemon's own 30 seconds.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        assert!(
+            child.exit_handle().wait_until(deadline).unwrap(),
+            "the daemon still runs after kill"
+        );
+        // A second kill of the exited daemon is not an error.
+        child.kill().unwrap();
+        let status = child.wait().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+        }
+        #[cfg(windows)]
+        assert!(!status.success());
+    }
+
+    #[test]
     fn a_daemon_reports_progress_then_ready() {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("report");
@@ -1217,13 +1549,15 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(channel.wait(SILENCE), Err(NotReady::Died));
+        // It exited with code zero, as a daemon that lost the bind election
+        // does, so probing goes on until the deadline.
+        let deadline = Instant::now() + Duration::from_millis(200);
         assert_eq!(
-            child
-                .wait_until_live(Instant::now() + SILENCE, || false)
-                .unwrap(),
+            child.wait_until_live(deadline, || false).unwrap(),
             Startup::Exited,
         );
-        child.wait().unwrap();
+        assert!(Instant::now() >= deadline);
+        assert!(child.wait().unwrap().success());
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "exiting");
     }
 

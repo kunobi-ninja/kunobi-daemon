@@ -88,9 +88,20 @@ impl Candidate {
         self.selected = true;
     }
     /// Kill the candidate and wait for it to exit.
+    ///
+    /// With `local`, a candidate its exit handle saw exit is not signalled:
+    /// in a process that ignores SIGCHLD its PID may name another process by
+    /// now (see `local::kill_child`). There the wait then fails at once,
+    /// because the kernel discarded the status.
     fn stop(&mut self) -> io::Result<ExitStatus> {
         match &mut self.process {
-            Process::Child { child, .. } => {
+            #[cfg(feature = "local")]
+            Process::Child { child, exit } => {
+                crate::local::kill_child(|| child.kill(), exit.as_mut())?;
+                child.wait()
+            }
+            #[cfg(not(feature = "local"))]
+            Process::Child { child } => {
                 child.kill()?;
                 child.wait()
             }

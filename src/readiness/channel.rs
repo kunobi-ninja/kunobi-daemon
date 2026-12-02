@@ -589,7 +589,11 @@ impl Notifier {
 /// the winner still reports it current. A committed selection wins too: the
 /// probe then reports no proof instead of failing, so the wait ends in
 /// [`Selection::Committed`](crate::selection::Selection::Committed) at the
-/// proof budget and the selected daemon is not treated as failed.
+/// proof budget and the selected daemon is not treated as failed. The losing
+/// daemon can exit before the winner serves, though, and a probe that fails
+/// then ends the wait with [`NotReady::Died`]. Where launchers race for the
+/// endpoint, treat that error as a reason to probe again, not as proof that
+/// nothing serves.
 ///
 /// The selection's commit budget still bounds the total wait. With a channel
 /// it can be generous; the silence bound catches a daemon that stopped

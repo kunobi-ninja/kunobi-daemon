@@ -40,9 +40,44 @@ fn opened_after(error: io::Error) -> io::Result<Opened> {
     }
 }
 
+/// What a failed `pidfd_send_signal` means for a kill. ESRCH: the process
+/// already exited, so there is nothing to kill. ENOSYS or EPERM: the call is
+/// unavailable or refused by seccomp, as for `pidfd_open`; `None` asks the
+/// caller to kill by PID.
+fn signalled_after(error: io::Error) -> Option<io::Result<()>> {
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Some(Ok(())),
+        Some(libc::ENOSYS | libc::EPERM) => None,
+        _ => Some(Err(error)),
+    }
+}
+
 impl Event {
     pub(super) fn wait(&mut self, deadline: Option<Instant>) -> io::Result<bool> {
         wait_readable(self.pidfd.as_raw_fd(), deadline)
+    }
+
+    /// Send SIGKILL through the pidfd, which reaches only this process even
+    /// after its PID is reused. `None` if this system refuses the call, so
+    /// the caller kills by PID instead.
+    pub(super) fn kill(&self) -> Option<io::Result<()>> {
+        // SAFETY: pidfd_send_signal(2) takes a pidfd this event owns, a signal
+        // number, a null siginfo pointer, which makes it act as kill(2), and a
+        // zero flags word. The kernel reads no memory of ours.
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.as_raw_fd(),
+                libc::SIGKILL,
+                std::ptr::null::<libc::siginfo_t>(),
+                0 as libc::c_uint,
+            )
+        };
+        if result == -1 {
+            signalled_after(io::Error::last_os_error())
+        } else {
+            Some(Ok(()))
+        }
     }
 
     #[cfg(feature = "async")]
@@ -149,6 +184,25 @@ mod tests {
         assert!(matches!(from(libc::EPERM), Ok(Opened::Unsupported)));
         let error = from(libc::EMFILE).err().unwrap();
         assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+    }
+
+    #[test]
+    fn a_kill_of_an_exited_process_succeeds_and_a_refused_call_falls_back() {
+        let from = |errno| signalled_after(io::Error::from_raw_os_error(errno));
+        assert!(matches!(from(libc::ESRCH), Some(Ok(()))));
+        assert!(from(libc::ENOSYS).is_none());
+        assert!(from(libc::EPERM).is_none());
+        let error = from(libc::EBADF).unwrap().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[test]
+    fn a_kill_through_a_descriptor_that_is_no_pidfd_fails() {
+        let event = Event {
+            pidfd: OwnedFd::from(std::fs::File::open("/dev/null").unwrap()),
+        };
+        let error = event.kill().unwrap().unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
     }
 
     #[test]
