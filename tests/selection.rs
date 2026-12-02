@@ -441,6 +441,43 @@ mod asynchronous {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn default_async_evidence_waits_the_poll_interval() {
+        let mut handoff = Handoff {
+            committed: Arc::new(AtomicBool::new(false)),
+            probes: 0,
+        };
+        let start = Instant::now();
+        handoff.wait(start + Duration::from_secs(60)).await;
+        assert_eq!(start.elapsed(), kunobi_daemon::readiness::POLL_INTERVAL);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_proof_that_arrives_at_the_round_deadline_is_rejected() {
+        /// Answers exactly when the commit budget ends.
+        struct AtTheDeadline(Duration);
+        impl AsyncEvidence for AtTheDeadline {
+            type Proof = ();
+            type Error = ();
+            async fn committed(&mut self) -> Result<bool, ()> {
+                Ok(false)
+            }
+            async fn probe(&mut self) -> Result<Option<()>, ()> {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "Paused Tokio time ends the probe exactly at the round deadline."
+                )]
+                tokio::time::sleep(self.0).await;
+                Ok(Some(()))
+            }
+        }
+        let budget = Budget::new(Duration::from_millis(50), Duration::ZERO);
+        assert_eq!(
+            await_selection_async(budget, &mut AtTheDeadline(budget.commit)).await,
+            Ok(Selection::NotCommitted)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_wakeable_source_replaces_the_poll_interval() {
         // A source with its own wake-up keeps the decision rules unchanged.
         struct Woken(usize);

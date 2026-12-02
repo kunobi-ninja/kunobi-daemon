@@ -51,7 +51,7 @@ pub fn warm_executable(path: &Path) -> io::Result<()> {
         open.custom_flags(libc::O_NONBLOCK);
     }
     // Checked through the open handle, so the file read is the one checked.
-    let mut file = open.open(path)?;
+    let file = open.open(path)?;
     let metadata = file.metadata()?;
     if metadata.is_dir() {
         return Err(io::Error::new(
@@ -65,16 +65,11 @@ pub fn warm_executable(path: &Path) -> io::Result<()> {
             "warmup path is not a regular file",
         ));
     }
-    let mut remaining = metadata.len();
+    // `take` stops at the length the metadata gave, and at an earlier end of
+    // file if the file shrank.
+    let mut file = file.take(metadata.len());
     let mut buffer = vec![0u8; WINDOW];
-    while remaining > 0 {
-        let want = WINDOW.min(remaining as usize);
-        let got = file.read(&mut buffer[..want])?;
-        if got == 0 {
-            break;
-        }
-        remaining -= got as u64;
-    }
+    while file.read(&mut buffer)? != 0 {}
     Ok(())
 }
 
@@ -358,5 +353,54 @@ mod tests {
         first_refusal.recv().unwrap();
         drop(writer);
         assert!(retrying.join().unwrap().unwrap().success());
+    }
+
+    /// A shim this process holds open for writing, so Linux refuses to exec it.
+    #[cfg(target_os = "linux")]
+    fn busy_shim(dir: &Path) -> (std::path::PathBuf, std::fs::File) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+        let shim = dir.join("shim.sh");
+        let mut writer = std::fs::File::create(&shim).unwrap();
+        writer.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (shim, writer)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_executable_is_retried_with_a_growing_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shim, _writer) = busy_shim(dir.path());
+        let mut refusals = 0;
+        let busy = spawn_when_free(
+            &mut Command::new(&shim),
+            Instant::now() + Duration::from_millis(300),
+            || refusals += 1,
+        )
+        .unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::ExecutableFileBusy);
+        // Pauses of 1, 2, 4 ... ms, capped at 50 ms, fit about a dozen
+        // attempts into 300 ms. Sleeps only run long, so this is an upper bound.
+        assert!(refusals <= 15, "{refusals} attempts in 300 ms");
+    }
+
+    /// The reaper thread keeps retrying a busy executable until the runaway
+    /// limit, even when the caller's deadline has already passed.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_busy_executable_is_retried_until_the_runaway_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (shim, _writer) = busy_shim(dir.path());
+        let started = Instant::now();
+        let runaway = Duration::from_millis(200);
+        let exited = start(&shim, &[] as &[&str], started, runaway).unwrap();
+        let busy = exited.recv().unwrap().unwrap_err();
+        assert_eq!(busy.kind(), io::ErrorKind::ExecutableFileBusy);
+        assert!(
+            started.elapsed() >= runaway,
+            "gave up after {:?}",
+            started.elapsed()
+        );
     }
 }

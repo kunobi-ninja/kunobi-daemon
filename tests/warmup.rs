@@ -14,6 +14,28 @@ fn prefault_reads_an_existing_file_and_rejects_missing_paths() {
     assert_eq!(missing.kind(), io::ErrorKind::NotFound);
 }
 
+/// Bytes this process has read through `read` calls, from any thread.
+#[cfg(target_os = "linux")]
+fn bytes_read() -> u64 {
+    let io = std::fs::read_to_string("/proc/self/io").unwrap();
+    let rchar = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+    rchar.unwrap().parse().unwrap()
+}
+
+/// Every byte is read, not only the first window.
+#[cfg(target_os = "linux")]
+#[test]
+fn prefault_reads_the_whole_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("shim");
+    let length = 1_000_000;
+    std::fs::write(&file, vec![0xA5; length]).unwrap();
+    let before = bytes_read();
+    warm_executable(&file).unwrap();
+    let read = bytes_read() - before;
+    assert!(read >= length as u64, "read {read} of {length} bytes");
+}
+
 #[test]
 fn an_empty_file_is_already_warm() {
     let dir = tempfile::tempdir().unwrap();

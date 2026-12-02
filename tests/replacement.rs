@@ -143,6 +143,17 @@ fn pending_verification_retries_only_the_probe_and_pending_retirement_is_not_com
     );
 }
 
+/// Bytes this process has read through `read` calls, from any thread.
+#[cfg(target_os = "linux")]
+fn bytes_read() -> u64 {
+    let io = std::fs::read_to_string("/proc/self/io").unwrap();
+    let rchar = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+    rchar.unwrap().parse().unwrap()
+}
+
+/// Size of the shim the warming tests prefault.
+const SHIM_BYTES: usize = 1_000_000;
+
 #[test]
 fn commit_prefaults_warmup_paths_and_ignores_missing_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -150,18 +161,249 @@ fn commit_prefaults_warmup_paths_and_ignores_missing_files() {
         .unwrap()
         .unwrap();
     let shim = dir.path().join("shim");
-    std::fs::write(&shim, vec![1; 8_192]).unwrap();
+    std::fs::write(&shim, vec![1; SHIM_BYTES]).unwrap();
     let mut driver = Recorder {
         steps: vec![],
         fail: None,
         pending: None,
-        warmup: vec![shim, dir.path().join("absent")],
+        warmup: vec![dir.path().join("absent"), shim],
     };
+    #[cfg(target_os = "linux")]
+    let before = bytes_read();
     assert_eq!(
         replacement::run(&lock, Mode::Exclusive, budgets(), &mut driver).unwrap(),
         Outcome::Complete
     );
     assert_eq!(*driver.steps.last().unwrap(), Step::Commit);
+    #[cfg(target_os = "linux")]
+    {
+        let read = bytes_read() - before;
+        assert!(read >= SHIM_BYTES as u64, "read {read} bytes");
+    }
+}
+
+#[cfg(feature = "async")]
+#[tokio::test]
+async fn async_commit_prefaults_warmup_paths_and_ignores_missing_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
+        .unwrap()
+        .unwrap();
+    let shim = dir.path().join("shim");
+    std::fs::write(&shim, vec![1; SHIM_BYTES]).unwrap();
+    let mut driver = AsyncRecorder::new(vec![dir.path().join("absent"), shim]);
+    #[cfg(target_os = "linux")]
+    let before = bytes_read();
+    assert_eq!(
+        replacement::run_async(&lock, Mode::Exclusive, budgets(), &mut driver)
+            .await
+            .unwrap(),
+        Outcome::Complete
+    );
+    assert_eq!(driver.0.last().unwrap().0, Step::Commit);
+    #[cfg(target_os = "linux")]
+    {
+        let read = bytes_read() - before;
+        assert!(read >= SHIM_BYTES as u64, "read {read} bytes");
+    }
+}
+
+#[test]
+fn a_driver_warms_nothing_unless_it_names_paths() {
+    struct Plain;
+    impl Driver for Plain {
+        type Error = Infallible;
+        fn perform(&mut self, _: Step, _: Option<Instant>) -> Result<Progress, Infallible> {
+            Ok(Progress::Done)
+        }
+    }
+    assert!(Driver::warmup_paths(&Plain).is_empty());
+    #[cfg(feature = "async")]
+    {
+        impl replacement::AsyncDriver for Plain {
+            type Error = Infallible;
+            async fn perform(
+                &mut self,
+                _: Step,
+                _: Option<tokio::time::Instant>,
+            ) -> Result<Progress, Infallible> {
+                Ok(Progress::Done)
+            }
+        }
+        assert!(replacement::AsyncDriver::warmup_paths(&Plain).is_empty());
+    }
+}
+
+#[test]
+fn warming_occurs_once_after_commit_and_never_for_unchanged_selection() {
+    struct Warming {
+        last: Option<Step>,
+        calls: std::cell::Cell<usize>,
+        unchanged: bool,
+    }
+    impl Driver for Warming {
+        type Error = Infallible;
+        fn perform(&mut self, step: Step, _: Option<Instant>) -> Result<Progress, Infallible> {
+            self.last = Some(step);
+            Ok(if self.unchanged {
+                Progress::Unchanged
+            } else {
+                Progress::Done
+            })
+        }
+        fn warmup_paths(&self) -> Vec<std::path::PathBuf> {
+            assert_eq!(
+                self.last,
+                Some(Step::Commit),
+                "warming preceded the commit or repeated after it"
+            );
+            self.calls.set(self.calls.get() + 1);
+            vec![]
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
+        .unwrap()
+        .unwrap();
+    for mode in [Mode::Exclusive, Mode::Overlap] {
+        for unchanged in [false, true] {
+            let mut driver = Warming {
+                last: None,
+                calls: 0.into(),
+                unchanged,
+            };
+            replacement::run(&lock, mode, budgets(), &mut driver).unwrap();
+            assert_eq!(driver.calls.get(), if unchanged { 0 } else { 1 });
+        }
+    }
+}
+
+/// Records each step and the deadline it was given.
+struct Deadlines(Vec<(Step, Option<Instant>)>);
+impl Driver for Deadlines {
+    type Error = Infallible;
+    fn perform(&mut self, step: Step, deadline: Option<Instant>) -> Result<Progress, Infallible> {
+        self.0.push((step, deadline));
+        Ok(Progress::Done)
+    }
+}
+
+/// Drain and Retire run under the drain budget. Every other step runs under
+/// the setup budget, which restarts after Drain.
+#[test]
+fn drain_and_retire_get_the_drain_budget_and_other_steps_the_setup_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
+        .unwrap()
+        .unwrap();
+    let budgets = Budgets::new(Duration::from_secs(10), Some(Duration::from_secs(3600)));
+    for (mode, drains) in [
+        (Mode::Exclusive, Step::Drain),
+        (Mode::Overlap, Step::Retire),
+    ] {
+        let mut driver = Deadlines(vec![]);
+        let before = Instant::now();
+        assert_eq!(
+            replacement::run(&lock, mode, budgets, &mut driver).unwrap(),
+            Outcome::Complete
+        );
+        assert!(driver.0.iter().any(|(step, _)| *step == drains), "{mode:?}");
+        for (step, deadline) in driver.0 {
+            let budget = deadline.unwrap() - before;
+            if step == drains {
+                assert!(budget > Duration::from_secs(1800), "{mode:?} {step:?}");
+            } else {
+                assert!(budget < Duration::from_secs(60), "{mode:?} {step:?}");
+            }
+        }
+    }
+}
+
+/// A blocking commit that returns after the setup deadline has still selected
+/// the candidate. Any other step that overruns fails at that step.
+#[test]
+fn a_late_commit_is_recorded_but_a_late_verification_fails() {
+    struct Late {
+        late: Step,
+        steps: Vec<Step>,
+    }
+    impl Driver for Late {
+        type Error = Infallible;
+        fn perform(
+            &mut self,
+            step: Step,
+            deadline: Option<Instant>,
+        ) -> Result<Progress, Infallible> {
+            self.steps.push(step);
+            if step == self.late {
+                let overrun = deadline.unwrap().saturating_duration_since(Instant::now());
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "The fixture returns after its deadline to show how the overrun is treated."
+                )]
+                std::thread::sleep(overrun + Duration::from_millis(1));
+            }
+            Ok(Progress::Done)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
+        .unwrap()
+        .unwrap();
+    let budgets = Budgets::new(Duration::from_millis(500), None);
+    let mut driver = Late {
+        late: Step::Commit,
+        steps: vec![],
+    };
+    assert_eq!(
+        replacement::run(&lock, Mode::Overlap, budgets, &mut driver).unwrap(),
+        Outcome::Complete
+    );
+    assert_eq!(driver.steps.last(), Some(&Step::Retire));
+    let mut driver = Late {
+        late: Step::Verify,
+        steps: vec![],
+    };
+    let failure = replacement::run(&lock, Mode::Overlap, budgets, &mut driver).unwrap_err();
+    assert_eq!(failure.step, Step::Verify);
+    assert!(matches!(failure.reason, Reason::Deadline));
+    assert!(!failure.committed);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test(start_paused = true)]
+async fn an_async_commit_that_ends_after_the_deadline_is_recorded() {
+    struct LateCommit(Vec<Step>);
+    impl replacement::AsyncDriver for LateCommit {
+        type Error = Infallible;
+        async fn perform(
+            &mut self,
+            step: Step,
+            deadline: Option<tokio::time::Instant>,
+        ) -> Result<Progress, Infallible> {
+            self.0.push(step);
+            if step == Step::Commit {
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "Paused Tokio time ends the commit after the setup deadline."
+                )]
+                tokio::time::sleep_until(deadline.unwrap() + Duration::from_millis(1)).await;
+            }
+            Ok(Progress::Done)
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
+        .unwrap()
+        .unwrap();
+    let mut driver = LateCommit(vec![]);
+    assert_eq!(
+        replacement::run_async(&lock, Mode::Overlap, budgets(), &mut driver)
+            .await
+            .unwrap(),
+        Outcome::Complete
+    );
+    assert_eq!(driver.0.last(), Some(&Step::Retire));
 }
 
 #[test]
@@ -308,7 +550,8 @@ fn an_initializing_owner_is_waited_for_without_preparation_or_drain() {
 #[cfg(feature = "async")]
 #[tokio::test(start_paused = true)]
 async fn an_initializing_owner_timeout_does_not_drain_or_spawn() {
-    struct Initializing;
+    /// When Recheck last ran.
+    struct Initializing(Option<tokio::time::Instant>);
     impl replacement::AsyncDriver for Initializing {
         type Error = Infallible;
         async fn perform(
@@ -317,6 +560,11 @@ async fn an_initializing_owner_timeout_does_not_drain_or_spawn() {
             _: Option<tokio::time::Instant>,
         ) -> Result<Progress, Self::Error> {
             assert_eq!(step, Step::Recheck);
+            let now = tokio::time::Instant::now();
+            if let Some(last) = self.0.replace(now) {
+                // Pending is retried after the poll interval, not at once.
+                assert_eq!(now - last, kunobi_daemon::readiness::POLL_INTERVAL);
+            }
             Ok(Progress::Pending)
         }
     }
@@ -324,7 +572,8 @@ async fn an_initializing_owner_timeout_does_not_drain_or_spawn() {
     let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
         .unwrap()
         .unwrap();
-    let error = replacement::run_async(&lock, Mode::Exclusive, budgets(), &mut Initializing)
+    let mut driver = Initializing(None);
+    let error = replacement::run_async(&lock, Mode::Exclusive, budgets(), &mut driver)
         .await
         .unwrap_err();
     assert_eq!(error.step, Step::Recheck);
@@ -364,6 +613,31 @@ async fn stateful_readiness_retains_the_probe_and_bounds_a_stalled_peer() {
     .unwrap();
     assert_eq!(result, None);
     assert_eq!(probe.0, 3);
+}
+
+#[cfg(feature = "async")]
+#[tokio::test(start_paused = true)]
+async fn async_readiness_waits_the_poll_interval_between_probes() {
+    struct Probed(Vec<tokio::time::Instant>);
+    impl kunobi_daemon::readiness::AsyncProbe for Probed {
+        type Proof = ();
+        type Error = Infallible;
+        async fn probe(&mut self) -> Result<Option<()>, Infallible> {
+            self.0.push(tokio::time::Instant::now());
+            Ok((self.0.len() == 2).then_some(()))
+        }
+    }
+    let mut probe = Probed(vec![]);
+    let result = kunobi_daemon::readiness::wait_until_async(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        &mut probe,
+    )
+    .await;
+    assert_eq!(result, Ok(Some(())));
+    assert_eq!(
+        probe.0[1] - probe.0[0],
+        kunobi_daemon::readiness::POLL_INTERVAL
+    );
 }
 
 #[cfg(feature = "async")]
@@ -502,18 +776,6 @@ impl replacement::AsyncDriver for AsyncRecorder {
 /// exclusive gives it to Drain and then restarts the setup budget.
 #[test]
 fn the_longest_budgets_do_not_overflow_their_deadlines() {
-    struct Deadlines(Vec<(Step, Option<Instant>)>);
-    impl Driver for Deadlines {
-        type Error = Infallible;
-        fn perform(
-            &mut self,
-            step: Step,
-            deadline: Option<Instant>,
-        ) -> Result<Progress, Infallible> {
-            self.0.push((step, deadline));
-            Ok(Progress::Done)
-        }
-    }
     let dir = tempfile::tempdir().unwrap();
     let lock = ProcessLock::try_acquire(dir.path().join("upgrade.lock"))
         .unwrap()
