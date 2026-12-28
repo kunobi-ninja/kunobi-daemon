@@ -275,12 +275,21 @@ consumer decides what a grant allows.
 Windows applications that delegate work can separately compare primary-token
 contexts with `local::security::compare_with_current_process`. The caller supplies
 a retained process handle obtained from its authenticated peer. The result
-distinguishes matching contexts, a known process-identity difference, and
-incompatible contexts. Failed queries return an error.
+distinguishes matching contexts, a known process-identity difference, a
+difference between ordinary default DACLs, and incompatible contexts. Failed
+queries return an error.
 
 Different `TSA://ProcUnique` values can still affect access rules. The shared
 comparison reports the difference; the application decides whether to trust the
-other process's access context. This helper does not change `SameUser`, connection
+other process's access context.
+
+Cygwin and MSYS2 give every process they start another default DACL, so a client
+started from Git Bash differs from a daemon started at login. The comparison
+reports this only when both DACLs hold nothing but plain allow entries for the
+user, the logon session, `SYSTEM` and Administrators. A default DACL decides who
+may open a new object that is given no descriptor and inherits no entry.
+
+This helper does not change `SameUser`, connection
 admission or dispatch. It compares supported token fields, not arbitrary process
 sandboxes or mitigations, and callers must recheck before delegating work.
 
