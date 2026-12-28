@@ -1,5 +1,6 @@
 //! Windows primary-token comparison.
 
+use super::dacl::compare_default_dacls;
 use super::{SecurityContextComparison, compare_token_generations};
 use std::io;
 use std::mem::{offset_of, size_of};
@@ -7,6 +8,9 @@ use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHand
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Security::*;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+/// `SE_GROUP_LOGON_ID`: marks the group SID of the token's logon session.
+const LOGON_ID: u32 = 0xC000_0000;
 
 /// Compare a process's primary token with this process's primary token.
 ///
@@ -22,8 +26,11 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken}
 ///
 /// Different opaque-attribute generations return `ProcessIdentityDiffers` only
 /// for matching empty lists or the known UINT64 `TSA://ProcUnique` shape (flags
-/// `0x41`, two values). Unknown shapes return `Incompatible`. Query or decoding
-/// failures return an error; callers must not turn that into an access grant.
+/// `0x41`, two values). Different default DACLs return `DefaultDaclDiffers` only
+/// when both hold nothing but plain allow entries for the user, the logon
+/// session, `SYSTEM` and Administrators. Unknown shapes return `Incompatible`.
+/// Query or decoding failures return an error; callers must not turn that into an
+/// access grant.
 /// Thread impersonation tokens and process mitigations are not compared.
 /// Recheck before delegating work because tokens can change after this snapshot.
 pub fn compare_with_current_process(
@@ -246,11 +253,51 @@ fn compare_tokens(peer: HANDLE, current: HANDLE) -> io::Result<SecurityContextCo
     {
         return Ok(SecurityContextComparison::Incompatible);
     }
-    if default_dacl(peer)? == default_dacl(current)? {
-        Ok(attributes)
-    } else {
-        Ok(SecurityContextComparison::Incompatible)
+    Ok(compare_default_dacls(
+        attributes,
+        default_dacl(peer)?.as_deref(),
+        default_dacl(current)?.as_deref(),
+        &ordinary_trustees(current)?,
+    ))
+}
+
+/// The SIDs an ordinary default DACL names: the user, the logon session,
+/// `SYSTEM` and the local Administrators group. The caller has established
+/// that both tokens have the same user and groups.
+fn ordinary_trustees(token: HANDLE) -> io::Result<Vec<Vec<u8>>> {
+    let user = Information::read(token, TokenUser)?;
+    let mut trustees = vec![
+        user.sid(user.value::<PSID>()?)?,
+        well_known_sid(WinLocalSystemSid)?,
+        well_known_sid(WinBuiltinAdministratorsSid)?,
+    ];
+    trustees.extend(
+        groups(token, TokenGroups)?
+            .into_iter()
+            .filter(|(_, attributes)| attributes & LOGON_ID == LOGON_ID)
+            .map(|(sid, _)| sid),
+    );
+    Ok(trustees)
+}
+
+fn well_known_sid(kind: WELL_KNOWN_SID_TYPE) -> io::Result<Vec<u8>> {
+    let mut length = SECURITY_MAX_SID_SIZE;
+    let mut storage = [0usize; (SECURITY_MAX_SID_SIZE as usize).div_ceil(size_of::<usize>())];
+    // SAFETY: The aligned buffer holds the documented maximum SID size, and
+    // these well-known SIDs need no domain.
+    if unsafe {
+        CreateWellKnownSid(
+            kind,
+            std::ptr::null_mut(),
+            storage.as_mut_ptr().cast(),
+            &mut length,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: Win32 wrote length bytes, at most the buffer it was given.
+    Ok(unsafe { std::slice::from_raw_parts(storage.as_ptr().cast(), length as usize) }.to_vec())
 }
 
 fn ordinary_attributes_match(peer: HANDLE, current: HANDLE) -> io::Result<bool> {
@@ -487,5 +534,83 @@ mod tests {
             compare_tokens(token.as_raw_handle(), restricted.as_raw_handle()).unwrap(),
             SecurityContextComparison::Incompatible
         );
+    }
+
+    /// A copy of this process's token whose default DACL grants `trustees`.
+    fn with_default_dacl(trustees: &[Vec<u8>]) -> OwnedHandle {
+        let source = token(current_process(), TOKEN_QUERY | TOKEN_DUPLICATE).unwrap();
+        let mut copy = std::ptr::null_mut();
+        assert_ne!(
+            // SAFETY: The source token permits duplication; Win32 initializes copy.
+            unsafe {
+                DuplicateTokenEx(
+                    source.as_raw_handle(),
+                    TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+                    std::ptr::null(),
+                    SecurityImpersonation,
+                    TokenPrimary,
+                    &mut copy,
+                )
+            },
+            0,
+            "{}",
+            io::Error::last_os_error()
+        );
+        // SAFETY: DuplicateTokenEx succeeded and transferred ownership of this handle.
+        let copy = unsafe { OwnedHandle::from_raw_handle(copy) };
+        let mut storage = [0usize; 64];
+        let acl = storage.as_mut_ptr().cast::<ACL>();
+        // SAFETY: The aligned buffer outlives every call, which bound their
+        // writes by the size given here; each SID is a complete Win32 SID.
+        unsafe {
+            assert_ne!(
+                InitializeAcl(acl, size_of_val(&storage) as u32, ACL_REVISION),
+                0
+            );
+            for sid in trustees {
+                assert_ne!(
+                    AddAccessAllowedAce(
+                        acl,
+                        ACL_REVISION,
+                        0x1000_0000,
+                        sid.as_ptr().cast_mut().cast()
+                    ),
+                    0
+                );
+            }
+            let dacl = TOKEN_DEFAULT_DACL { DefaultDacl: acl };
+            assert_ne!(
+                SetTokenInformation(
+                    copy.as_raw_handle(),
+                    TokenDefaultDacl,
+                    (&raw const dacl).cast(),
+                    size_of_val(&dacl) as u32,
+                ),
+                0,
+                "{}",
+                io::Error::last_os_error()
+            );
+        }
+        copy
+    }
+
+    #[test]
+    fn an_ordinary_default_dacl_difference_is_reported_as_one() {
+        let source = token(current_process(), TOKEN_QUERY).unwrap();
+        let ordinary = ordinary_trustees(source.as_raw_handle()).unwrap();
+        assert!(ordinary.len() >= 3, "{ordinary:?}");
+        let everyone = well_known_sid(WinWorldSid).unwrap();
+        let user = with_default_dacl(&ordinary[..1]);
+        let msys = with_default_dacl(&ordinary[..3]);
+        let open = with_default_dacl(&[ordinary[0].clone(), everyone]);
+        let compare = |a: &OwnedHandle, b: &OwnedHandle| {
+            compare_tokens(a.as_raw_handle(), b.as_raw_handle()).unwrap()
+        };
+        for (a, b) in [(&user, &msys), (&msys, &user)] {
+            assert_eq!(compare(a, b), SecurityContextComparison::DefaultDaclDiffers);
+        }
+        for (a, b) in [(&user, &open), (&open, &user)] {
+            assert_eq!(compare(a, b), SecurityContextComparison::Incompatible);
+        }
     }
 }

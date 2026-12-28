@@ -7,6 +7,8 @@
 
 #[cfg(any(windows, test))]
 mod attributes;
+#[cfg(any(windows, test))]
+mod dacl;
 #[cfg(windows)]
 mod windows;
 
@@ -26,6 +28,16 @@ pub enum SecurityContextComparison {
     /// Attribute values can affect access rules. A consumer must explicitly
     /// trust the other process's access context before accepting this result.
     ProcessIdentityDiffers,
+    /// The other compared access fields match, or differ only as
+    /// [`Self::ProcessIdentityDiffers`] describes, but the default DACLs differ.
+    /// Both hold only plain allow entries for the token's user, its logon
+    /// session, `SYSTEM` and the local Administrators group.
+    ///
+    /// Cygwin and MSYS2 (Git Bash) set such a DACL, which every process they
+    /// start inherits. It decides who may open an object created without a
+    /// security descriptor where no entry is inherited. A consumer must
+    /// explicitly trust the other process to create such objects.
+    DefaultDaclDiffers,
     /// An access field differs or an unsupported claim, capability or attribute
     /// prevents establishing a compatible context.
     Incompatible,
